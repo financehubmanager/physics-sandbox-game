@@ -1,287 +1,217 @@
-// main.js — one clear job: boot the game, wire the UI, run the loop.
-// The simulation lives in physics.js, the scenes in world.js, the painting
-// in render.js; this file only connects them and owns the HUD state.
-import { WORLD, TOOLS, MODES } from './config.js';
-import { mulberry32 } from './random.js';
-import { makeWorld, stepWorld, removeBody, explodeAt, wakeBody } from './physics.js';
-import { makeScenery, renderWorld } from './render.js';
-import { makeAudio } from './audio.js';
-import { makeInput } from './input.js';
-import { buildFreePlay, buildBridge, buildTower, buildKnockdown, updateChallenge, spawnDust, spawnExplosion, countPlayerParts } from './world.js';
-import { buildShot } from './shots.js';
+// GravityWorks — boot, main loop, HUD wiring, deterministic shot mode.
+// One job: own the browser side (canvas, toolbar, animation loop) and drive
+// the pure world. Exposes window.__game for playtests and debugging.
 
-const params = new URLSearchParams(location.search);
-const shotName = params.get('shot');
-const seed = Number(params.get('seed') || '1');
+import { MODES, STEP, TOOL_DEFS, WORLD } from './config.js';
+import { createAudio } from './audio.js';
+import { createInput } from './input.js';
+import { drawScene, spawnParticles, stepParticles } from './render.js';
+import { getShot, setupShot } from './shots.js';
+import { createGame, cycleGravity, resetGame, startCartTest, stepGame } from './world.js';
+import { makeRng } from './random.js';
 
-const canvas = document.getElementById('game-canvas');
+const params = new URLSearchParams(window.location.search);
+const seed = parseInt(params.get('seed') || '1', 10) || 1;
+const shotId = params.get('shot') ? parseInt(params.get('shot'), 10) : 0;
+const startMode = params.get('mode') || 'free';
+
+const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
-canvas.width = WORLD.width;
-canvas.height = WORLD.height;
-
-const rng = mulberry32(seed);
-const scenery = makeScenery(mulberry32(7));
-const audio = makeAudio();
-
-const world = makeWorld({
-  onImpact: (a, b, speed, x, y) => {
-    spawnDust(world, rng, x, y, speed > 600 ? 8 : 4, speed > 600);
-    audio.thud(speed);
-    if (speed > 520) {
-      if (a.material === 'bomb') detonateBomb(a);
-      if (b.material === 'bomb') detonateBomb(b);
-    }
-    if (speed > 900) audio.creak();
-  },
-  onExplode: (x, y) => {
-    spawnExplosion(world, rng, x, y);
-  },
-});
+const audio = createAudio();
+const rng = makeRng(seed);
 
 const game = {
-  canvas, world, rng, audio,
-  challenge: null,
-  mode: 'free',
+  canvas,
+  world: createGame(MODES[startMode] ? startMode : 'free', rng),
   paused: false,
-  gravityMode: 0, // 0 normal, 1 moon, 2 zero-g
-  undoStack: [],
+  tool: 'grab',
   input: null,
-};
-window.__game = game; // debug hook: lets a playtest read world state
-
-function detonateBomb(body) {
-  if (!world.bodies.includes(body)) return;
-  spawnExplosion(world, rng, body.x, body.y);
-  explodeAt(world, body.x, body.y, 260, 90);
-  audio.boom();
-  removeBodyTracked(body);
-}
-game.detonateBomb = detonateBomb;
-
-function addBodyTracked(body, joints = []) {
-  game.undoStack.push({ type: 'add', bodies: body ? [body] : [], joints });
-  if (game.undoStack.length > 60) game.undoStack.shift();
-  updateStatus();
-}
-game.addBodyTracked = addBodyTracked;
-
-function removeBodyTracked(body) {
-  const joints = world.joints.filter((j) => j.a === body || j.b === body);
-  removeBody(world, body);
-  game.undoStack.push({ type: 'remove', bodies: [body], joints });
-  if (game.undoStack.length > 60) game.undoStack.shift();
-  updateStatus();
-}
-game.removeBodyTracked = removeBodyTracked;
-
-game.undo = function undo() {
-  const entry = game.undoStack.pop();
-  if (!entry) return;
-  if (entry.type === 'add') {
-    for (const b of entry.bodies) removeBody(world, b);
-    world.joints = world.joints.filter((j) => !entry.joints.includes(j));
-    // A wrecking ball spawn undone never got thrown: refund it.
-    if (entry.bodies.length === 1 && entry.bodies[0].material === 'ball'
-      && game.challenge && game.challenge.mode === 'knockdown') {
-      game.challenge.ballsLeft = Math.min(3, game.challenge.ballsLeft + 1);
-    }
-  } else if (entry.type === 'remove') {
-    for (const b of entry.bodies) world.bodies.push(b);
-    for (const j of entry.joints) world.joints.push(j);
-  } else if (entry.type === 'clear') {
-    for (const b of entry.bodies) world.bodies.push(b);
-    for (const j of entry.joints) world.joints.push(j);
-  }
-  updateStatus();
+  audio,
+  onInput() {
+    updateHud();
+  },
+  onModeChange() {
+    updateHud();
+    syncToolbar();
+  },
+  setTool(tool) {
+    game.tool = tool;
+    game.input.tool = tool;
+    syncToolbar();
+    updateHud();
+  },
+  setMode(modeId) {
+    resetGame(game.world, modeId);
+    game.onModeChange();
+  },
+  togglePause() {
+    game.paused = !game.paused;
+    updateHud();
+  },
+  cycleGravity() {
+    const label = cycleGravity(game.world);
+    updateHud();
+    return label;
+  },
+  testCart() {
+    startCartTest(game.world);
+    updateHud();
+  },
 };
 
-game.clearParts = function clearParts() {
-  const bodies = world.bodies.filter((b) => !b.isStatic);
-  const joints = [...world.joints];
-  for (const b of bodies) removeBody(world, b);
-  world.joints = [];
-  game.undoStack.push({ type: 'clear', bodies, joints });
-  updateStatus();
-};
+game.input = createInput(game);
 
-game.togglePause = function togglePause() {
-  world.paused = !world.paused;
-  pauseButton.textContent = world.paused ? '▶ Play' : '⏸ Pause';
-};
-
-game.resetMode = function resetMode() {
-  setMode(game.mode, true);
-};
-
-game.cycleGravity = function cycleGravity() {
-  game.gravityMode = (game.gravityMode + 1) % 3;
-  const scales = [1, 0.4, 0];
-  const names = ['Earth gravity', 'Moon gravity', 'Zero gravity'];
-  world.gravityScale = scales[game.gravityMode];
-  gravityButton.textContent = `Gravity: ${names[game.gravityMode]}`;
-};
-
-// ---- modes ----
-
-function setMode(mode, rebuild) {
-  if (!rebuild && mode === game.mode) return;
-  game.mode = mode;
-  world.bodies = [];
-  world.joints = [];
-  world.particles = [];
-  world.contacts.clear();
-  world.time = 0;
-  world.paused = false;
-  game.undoStack = [];
-  pauseButton.textContent = '⏸ Pause';
-  let state;
-  if (mode === 'bridge') state = buildBridge(world, rng);
-  else if (mode === 'tower') state = buildTower(world, rng);
-  else if (mode === 'knockdown') state = buildKnockdown(world, rng);
-  else state = buildFreePlay(world, rng);
-  game.challenge = state;
-  for (const btn of modeButtons) btn.classList.toggle('active', btn.dataset.mode === mode);
-  testButton.style.display = mode === 'bridge' ? '' : 'none';
-  updateStatus();
-}
-game.setMode = setMode;
-
-// ---- HUD ----
+// ------------------------------------------------------------ toolbar (DOM)
 
 const toolbar = document.getElementById('toolbar');
-const modeBar = document.getElementById('mode-bar');
-const statusText = document.getElementById('status-text');
-const partsText = document.getElementById('parts-text');
-const fpsText = document.getElementById('fps-text');
-const starsText = document.getElementById('stars-text');
-const pauseButton = document.getElementById('btn-pause');
-const gravityButton = document.getElementById('btn-gravity');
-const testButton = document.getElementById('btn-test');
-const modeButtons = [];
+const modeBar = document.getElementById('modebar');
+const statusEl = document.getElementById('status');
+const hintEl = document.getElementById('hint');
+const testBtn = document.getElementById('test-cart');
+const pauseBtn = document.getElementById('pause');
+const resetBtn = document.getElementById('reset');
+const undoBtn = document.getElementById('undo');
 
-for (const mode of MODES) {
+for (const mode of Object.values(MODES)) {
   const btn = document.createElement('button');
   btn.textContent = mode.label;
   btn.dataset.mode = mode.id;
   btn.className = 'mode-btn';
-  btn.addEventListener('click', () => { audio.unlock(); audio.click(); setMode(mode.id); });
+  btn.addEventListener('click', () => {
+    audio.unlock();
+    audio.play('click');
+    game.setMode(mode.id);
+  });
   modeBar.appendChild(btn);
-  modeButtons.push(btn);
 }
 
-const toolButtons = [];
-for (const tool of TOOLS) {
+for (const tool of TOOL_DEFS) {
   const btn = document.createElement('button');
+  btn.textContent = `${tool.label} (${tool.key})`;
+  btn.dataset.tool = tool.id;
   btn.className = 'tool-btn';
-  btn.innerHTML = `<span class="tool-key">${tool.key}</span><span class="tool-label">${tool.label}</span>`;
   btn.title = tool.hint;
   btn.addEventListener('click', () => {
     audio.unlock();
-    audio.click();
-    game.input.tool = tool.id;
-    for (const b of toolButtons) b.classList.toggle('active', b === btn);
-    statusText.textContent = tool.hint;
+    audio.play('click');
+    game.setTool(tool.id);
   });
   toolbar.appendChild(btn);
-  toolButtons.push(btn);
 }
-toolButtons[0].classList.add('active');
 
-pauseButton.addEventListener('click', () => { audio.unlock(); game.togglePause(); });
-gravityButton.addEventListener('click', () => { audio.unlock(); game.cycleGravity(); });
-document.getElementById('btn-clear').addEventListener('click', () => { audio.unlock(); game.clearParts(); });
-document.getElementById('btn-undo').addEventListener('click', () => { audio.unlock(); game.undo(); });
-document.getElementById('btn-sound').addEventListener('click', (e) => {
-  const muted = audio.toggleMute();
-  e.currentTarget.textContent = muted ? '🔇 Sound off' : '🔊 Sound on';
+testBtn.addEventListener('click', () => {
+  audio.unlock();
+  if (game.world.mode === 'bridge') startCartTest(game.world);
 });
-testButton.addEventListener('click', () => {
-  const ch = game.challenge;
-  if (!ch || ch.mode !== 'bridge') return;
-  ch.testRunning = true;
-  ch.status = 'running';
-  ch.testTime = 0;
-  ch.stuckTimer = 0;
-  ch.bestX = ch.cart.chassis.x;
-  ch.message = 'Cart rolling…';
-  audio.click();
-  updateStatus();
+pauseBtn.addEventListener('click', () => game.togglePause());
+resetBtn.addEventListener('click', () => {
+  game.setMode(game.world.mode);
 });
+undoBtn.addEventListener('click', () => game.input.undo());
+window.addEventListener('pointerdown', () => audio.unlock(), { once: true });
 
-function starString(n) {
+function syncToolbar() {
+  for (const btn of modeBar.querySelectorAll('.mode-btn')) {
+    btn.classList.toggle('active', btn.dataset.mode === game.world.mode);
+  }
+  for (const btn of toolbar.querySelectorAll('.tool-btn')) {
+    btn.classList.toggle('active', btn.dataset.tool === game.tool);
+  }
+  testBtn.style.display = game.world.mode === 'bridge' ? '' : 'none';
+}
+
+function starText(n) {
   return '★'.repeat(n) + '☆'.repeat(Math.max(0, 3 - n));
 }
 
-function updateStatus() {
-  const ch = game.challenge;
-  if (ch) {
-    statusText.textContent = ch.message || '';
-    starsText.textContent = ch.stars ? `Stars: ${starString(ch.stars)}` : '';
+function updateHud() {
+  const w = game.world;
+  const parts = w.parts.filter((p) => p.kind !== 'cart' && p.kind !== 'anchor').length;
+  let status = w.message || MODES[w.mode].hint;
+  if (game.paused) status = '⏸ Paused — press Space to resume. ' + status;
+  if (w.status === 'won') status = `${starText(w.stars)} ${w.message}`;
+  else if (w.status === 'lost') status = `✖ ${w.message}`;
+  statusEl.textContent = status;
+  const bits = [`Mode: ${MODES[w.mode].label}`, `Parts: ${parts}/${WORLD.maxParts}`];
+  if (w.mode === 'knockdown') bits.push(`Balls: ${w.ballsLeft}`, `Toppled: ${w.toppled}/${w.toppledTotal}`);
+  if (w.mode === 'tower' && w.holdTime > 0) bits.push(`Hold: ${w.holdTime.toFixed(1)} / 8 s`);
+  if (w.mode === 'bridge' && w.test.active) bits.push(`Test: ${w.test.time.toFixed(1)} s`);
+  bits.push(`Gravity: ${['normal', 'low', 'off'][w.gravityLevel]}`);
+  hintEl.textContent = bits.join('  •  ');
+  pauseBtn.textContent = game.paused ? 'Resume (Space)' : 'Pause (Space)';
+}
+
+// ------------------------------------------------------------------ fx drain
+
+function drainFx() {
+  const w = game.world;
+  if (w.fx.length === 0) return;
+  const events = w.fx.splice(0, w.fx.length);
+  spawnParticles(w, events);
+  for (const ev of events) {
+    if (ev.type === 'impact') audio.play('thud', ev.strength);
+    else if (ev.type === 'boom') audio.play('boom');
+    else if (ev.type === 'snap') audio.play('snap');
+    else if (ev.type === 'weld') audio.play('weld');
+    else if (ev.type === 'sound') audio.play(ev.name);
   }
-  partsText.textContent = `Parts: ${countPlayerParts(world)} / ${WORLD.maxBodies}`;
 }
 
-// ---- input ----
+// ------------------------------------------------------------------ main loop
 
-game.input = makeInput(game);
-
-game.renderOnce = function renderOnce() {
-  renderWorld(ctx, world, scenery, {
-    ghost: game.input.ghost,
-    grabbed: game.input.grabbed,
-    challenge: game.challenge,
-  });
-};
-
-// ---- boot ----
-
-if (shotName) {
-  buildShot(game, shotName);
-  updateStatus();
-} else {
-  setMode('free', true);
-}
-
-// ---- main loop: fixed timestep, decoupled from frame rate ----
-
-let lastTime = performance.now();
-let accumulator = 0;
-let fpsEMA = 60;
-let lastFpsUpdate = 0;
+let last = performance.now();
+let acc = 0;
 
 function frame(now) {
-  requestAnimationFrame(frame);
-  let frameDt = (now - lastTime) / 1000;
-  lastTime = now;
-  if (frameDt > 0.1) frameDt = 0.1;
-  fpsEMA = fpsEMA * 0.95 + (1 / Math.max(frameDt, 1e-4)) * 0.05;
-  if (now - lastFpsUpdate > 500) {
-    fpsText.textContent = `FPS: ${Math.round(fpsEMA)}`;
-    lastFpsUpdate = now;
-  }
-  if (!world.paused) {
-    accumulator += frameDt;
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  if (!game.paused) {
+    acc += dt;
     let steps = 0;
-    while (accumulator >= WORLD.step && steps < 10) {
-      stepWorld(world, WORLD.step);
-      accumulator -= WORLD.step;
-      steps++;
+    while (acc >= STEP && steps < 10) {
+      stepGame(game.world, STEP);
+      acc -= STEP;
+      steps += 1;
     }
-    if (steps >= 10) accumulator = 0;
-    updateChallenge(world, game.challenge, frameDt, rng);
-    if (game.challenge && (game.challenge.status === 'won' || game.challenge.status === 'lost')) {
-      if (game.challenge.status === 'won' && !game.challenge._announced) {
-        game.challenge._announced = true;
-        audio.win();
-      } else if (game.challenge.status === 'lost' && !game.challenge._announced) {
-        game.challenge._announced = true;
-        audio.lose();
-      }
-    }
+    if (steps === 10) acc = 0;
+    stepParticles(game.world, dt);
+    drainFx();
   }
-  // Challenge messages can change without the sim running (tower hold).
-  updateStatus();
-  game.renderOnce();
+  drawScene(ctx, game.world, { preview: game.input.preview });
+  updateHud();
+  requestAnimationFrame(frame);
 }
 
-if (!shotName) requestAnimationFrame(frame);
+// ------------------------------------------------------------------ shot mode
+
+function runShot() {
+  audio.enabled = false; // shots are silent by design
+  // Each shot runs in its own mode (bridge needs the canyon, tower needs
+  // the flag line): rebuild the world in that mode first.
+  const shot = getShot(shotId);
+  resetGame(game.world, shot.mode);
+  syncToolbar(); // highlight the shot's mode (and show TEST CART in Bridge)
+  const w = game.world;
+  const ticks = setupShot(w, shotId);
+  // Drain fx + particles so the final frame shows the blast/confetti.
+  for (let i = 0; i < 30; i++) stepParticles(w, STEP);
+  drainFx();
+  for (let i = 0; i < 30; i++) stepParticles(w, STEP);
+  drawScene(ctx, w, {});
+  updateHud();
+  window.__shotTicks = ticks;
+  window.__shotReady = true;
+}
+
+// ------------------------------------------------------------------ boot
+
+syncToolbar();
+updateHud();
+window.__game = game;
+
+if (shotId) {
+  // Deterministic shot: build + step synchronously, then render once.
+  runShot();
+} else {
+  requestAnimationFrame(frame);
+}
