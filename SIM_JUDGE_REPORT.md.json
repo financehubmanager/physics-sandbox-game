@@ -1,0 +1,100 @@
+{
+ "slug": "best-physics-sandbox-game-20261129-0300",
+ "provider": "gemini",
+ "model": "gemini-3.5-flash",
+ "verdict": "WORTH SUBMIT",
+ "win_rate": 1.0,
+ "n_calls": 2,
+ "total_tokens": 9384,
+ "duels": [
+  [
+   "OLD",
+   {
+    "x": "NEW",
+    "y": "OLD",
+    "calls": [
+     {
+      "order": [
+       "NEW",
+       "OLD"
+      ],
+      "winner": "NEW",
+      "margin": 3,
+      "deciding_criterion": 5,
+      "per_criterion": [
+       {
+        "criterion": 1,
+        "winner": "A",
+        "note": "Both display a feature-packed physics sandbox game, though Entry A shows a successful tower build in its screenshot."
+       },
+       {
+        "criterion": 2,
+        "winner": "tie",
+        "note": "Both demonstrate equal gameplay depth with multiple modes, interactive parts, and destructive goals."
+       },
+       {
+        "criterion": 3,
+        "winner": "tie",
+        "note": "Both showcase identical visual UI, precise building tools, and physics simulation."
+       },
+       {
+        "criterion": 4,
+        "winner": "tie",
+        "note": "Visual art style, materials, and canvas layouts are virtually identical between both entries."
+       },
+       {
+        "criterion": 5,
+        "winner": "A",
+        "note": "Entry A provides a clean, well-modularized source outline split into specific single-responsibility files, while Entry B has no source outline."
+       }
+      ],
+      "reason": "Entry A clearly wins on structure (Criterion 5) with a well-organized, modular codebase split logically across source files, whereas Entry B provides no outline files. Entry A also displays a completed tower structure in its gameplay screenshots.",
+      "tokens": 4784
+     },
+     {
+      "order": [
+       "OLD",
+       "NEW"
+      ],
+      "winner": "NEW",
+      "margin": 3,
+      "deciding_criterion": 5,
+      "per_criterion": [
+       {
+        "criterion": 1,
+        "winner": "tie",
+        "note": "Both entries present the exact same physics sandbox game visually across all screenshots."
+       },
+       {
+        "criterion": 2,
+        "winner": "tie",
+        "note": "Both offer identical tools and game modes including Bridge, Tower, and Knockdown."
+       },
+       {
+        "criterion": 3,
+        "winner": "tie",
+        "note": "Both display identical simulation quality and UI controls."
+       },
+       {
+        "criterion": 4,
+        "winner": "tie",
+        "note": "Both use identical visual assets and UI layout."
+       },
+       {
+        "criterion": 5,
+        "winner": "B",
+        "note": "Entry B provides a full, clean modular source code outline, whereas Entry A provides no source code outline."
+       }
+      ],
+      "reason": "Since both entries show the same game visually, Criterion 5 decides the winner. Entry B provides a well-structured, modular codebase outline divided into clear single-responsibility files, whereas Entry A has no outline provided.",
+      "tokens": 4600
+     }
+    ],
+    "avg_margin": 3.0,
+    "winner": "NEW",
+    "n_calls": 2,
+    "total_tokens": 9384
+   }
+  ]
+ ]
+}
