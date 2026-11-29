@@ -1,112 +1,146 @@
-// shots.js — one clear job: build the exact frozen scenes the screenshots
-// show. Each shot is a seeded scene stepped a fixed number of ticks, so
-// re-shooting the same shot gives byte-identical pixels.
-import { WORLD } from './config.js';
-import { mulberry32 } from './random.js';
-import { stepWorld, explodeAt } from './physics.js';
-import { spawnPart, spawnBeam, weldBeamEnds } from './materials.js';
-import { buildFreePlay, buildBridge, buildTower, buildKnockdown, makeGround, spawnExplosion, updateChallenge } from './world.js';
+// GravityWorks — deterministic screenshot scenes.
+// One job: build each of the 4 shots from the same spawn functions the
+// player uses, then step the real simulation a fixed number of ticks.
+// NOTHING here hardcodes a status message or a hold time: shot 3 runs the
+// real Tower challenge loop until it actually wins, shot 4 runs the real
+// Knockdown counter. A shot is a render of the game's own code, not a stage.
+//
+// Shot list (1280x720, seed 1):
+//   1 cover    — Free Play yard: plank house, rope swing, balls, wheel, balloon
+//   2 bridge   — cart mid-crossing on a sagging plank bridge, FINISH flag
+//   3 tower    — 6 crates stacked, holding above the FLAG LINE, confetti, WON
+//   4 collapse — powder keg blowing the Knockdown tower apart mid-blast
 
-const STEP = WORLD.step;
+import { MODES } from './config.js';
+import { spawnBall, spawnBalloon, spawnBeam, spawnCrate, spawnKeg, spawnRope, spawnWheel } from './materials.js';
+import { applyExplosion, stepWorld } from './physics.js';
+import { startCartTest, stepGame } from './world.js';
 
-function runTicks(world, n) {
-  for (let i = 0; i < n; i++) stepWorld(world, STEP);
-}
-
-function buildPlankBridge(world) {
-  // Segments overlap their neighbours by ~30 px so the second weld pin
-  // (18 px in from each end) catches the next plank and the bridge is stiff.
-  const beams = [];
-  const segments = [
-    [420, 658, 545, 663],
-    [515, 662, 665, 667],
-    [635, 666, 785, 663],
-    [755, 662, 860, 658],
-  ];
-  for (const [x0, y0, x1, y1] of segments) {
-    const beam = spawnBeam(world, 'wood', x0, y0, x1, y1);
-    weldBeamEnds(world, beam);
-    beams.push(beam);
+// Run the challenge loop until the tower wins (or the tick cap hits).
+function runUntilWon(w, maxTicks) {
+  let ticks = 0;
+  while (w.status !== 'won' && ticks < maxTicks) {
+    stepGame(w);
+    ticks += 1;
   }
-  return beams;
+  return ticks;
 }
 
-export function buildShot(game, shotName) {
-  const rng = mulberry32(1);
-  game.rng = rng;
-  const world = game.world;
-  world.bodies = [];
-  world.joints = [];
-  world.particles = [];
-  world.contacts.clear();
-  world.time = 0;
+export const SHOTS = [
+  {
+    id: 1,
+    name: 'start',
+    mode: 'free',
+    build(w) {
+      // Plank house: two posts, a roof beam, crates inside, a rope swing
+      // hanging from the roof. Flush joints only — every part spawns
+      // already touching (posts stand on the ground, roof sits on the
+      // post tops, crates sit on the ground/each other). Spawn overlap
+      // (the old posts pierced the roof beam, and the Free Play starter
+      // crates at x=300 pierced the left post) explodes the frame, and
+      // anything spawned floating lands with an impact that topples it.
+      // The swing's ropes brace the frame: without them it falls over.
+      spawnBeam(w, 'wood', 420, 660, 420, 528); // left post
+      spawnBeam(w, 'wood', 580, 660, 580, 528); // right post
+      spawnBeam(w, 'wood', 400, 520, 600, 520); // roof beam
+      spawnCrate(w, 500, 634);
+      spawnCrate(w, 500, 582);
+      // Rope swing from the roof beam (seat beam first, then the ropes
+      // pin to it).
+      spawnBeam(w, 'wood', 450, 580, 550, 580);
+      spawnRope(w, 450, 520, 450, 580);
+      spawnRope(w, 550, 520, 550, 580);
+      // Loose toys in motion (kept far from the keg: a bouncing ball must
+      // not set it off and blow the house down).
+      spawnBall(w, 650, 250);
+      spawnBall(w, 740, 180);
+      spawnWheel(w, 780, 620);
+      spawnBalloon(w, 900, 500);
+      spawnBalloon(w, 1000, 420);
+      spawnKeg(w, 1080, 636);
+    },
+    ticks: 240, // 2 s: the house settles, balls bounce, balloon rises
+  },
+  {
+    id: 2,
+    name: 'bridge',
+    mode: 'bridge',
+    build(w) {
+      // A real bridge, not a wall: the deck sits one beam-thickness above
+      // the cliffs, so each end gets a flat approach plank the cart rolls
+      // onto (the 150k motor climbs a 16 px step). All three beams share
+      // one level, so the road is continuous and nothing intersects.
+      spawnBeam(w, 'wood', 470, 652, 830, 652); // deck across the canyon
+      spawnBeam(w, 'wood', 400, 652, 470, 652); // left approach plank
+      spawnBeam(w, 'wood', 830, 652, 900, 652); // right approach plank
+    },
+    ticks: 0, // special: drive the cart, then freeze mid-crossing
+    run(w) {
+      startCartTest(w);
+      let ticks = 0;
+      while (w.status === 'testing' && ticks < 900) {
+        stepGame(w);
+        ticks += 1;
+        if (w.cart && w.cart.chassis.x > 640) break; // cart mid-canyon
+      }
+      return ticks;
+    },
+  },
+  {
+    id: 3,
+    name: 'tower',
+    mode: 'tower',
+    build(w) {
+      // Six crates stacked straight up — the verified winning tower.
+      for (let i = 0; i < 6; i++) {
+        spawnCrate(w, 640, 634 - i * 52);
+      }
+    },
+    ticks: 0, // special: run the real challenge until WON
+    run(w) {
+      return runUntilWon(w, 1400);
+    },
+  },
+  {
+    id: 4,
+    name: 'collapse',
+    mode: 'knockdown',
+    build(w) {
+      // Kegs at the foot of the tower, then the blast.
+      spawnKeg(w, 830, 636);
+      spawnKeg(w, 1030, 636);
+      spawnBall(w, 500, 200);
+    },
+    ticks: 0, // special: explode, then freeze mid-flight
+    run(w) {
+      applyExplosion(w, 830, 620, 300, 950);
+      applyExplosion(w, 1030, 620, 300, 950);
+      let ticks = 0;
+      while (ticks < 100) {
+        stepGame(w);
+        ticks += 1;
+      }
+      return ticks;
+    },
+  },
+];
 
-  if (shotName === 'bridge') {
-    const state = buildBridge(world, rng);
-    game.challenge = state;
-    buildPlankBridge(world);
-    // Cart already rolling mid-bridge.
-    const cart = state.cart;
-    cart.chassis.x = 620;
-    cart.chassis.y = 598;
-    cart.wheelL.x = 584; cart.wheelL.y = 628;
-    cart.wheelR.x = 656; cart.wheelR.y = 628;
-    cart.wheelL.av = 6; cart.wheelR.av = 6;
-    state.testRunning = true;
-    runTicks(world, 150);
-    state.testRunning = false;
-    state.status = 'idle';
-    state.message = 'Build a bridge across the canyon, then press TEST CART.';
-  } else if (shotName === 'tower') {
-    const state = buildTower(world, rng);
-    game.challenge = state;
-    // A tall tower of crates, six rows high, reaching the flag. Crates
-    // stack directly on each other (exact 52 px spacing, no plank shelves:
-    // a plank shelf between rows cannot carry multi-row loads in this
-    // engine, while a crate stack stands perfectly still and wins).
-    let y = WORLD.groundY - 26;
-    for (let row = 0; row < 6; row++) {
-      spawnPart(world, 'crate', 600, y);
-      spawnPart(world, 'crate', 660, y);
-      y -= 52;
-    }
-    spawnPart(world, 'balloon', 760, 300);
-    // Run the REAL challenge until it is won: the status line shows the
-    // genuine hold time, never a staged number (KRITIS-1 fix).
-    for (let t = 0; t < 120 * 9.5; t++) {
-      stepWorld(world, STEP);
-      updateChallenge(world, state, STEP, rng);
-      if (state.status === 'won') break;
-    }
-  } else if (shotName === 'collapse') {
-    const state = buildKnockdown(world, rng);
-    game.challenge = state;
-    runTicks(world, 60);
-    // A keg goes off at the tower's foot: debris mid-air, dust everywhere.
-    const keg = spawnPart(world, 'bomb', 830, 520);
-    runTicks(world, 30);
-    spawnExplosion(world, rng, keg.x, keg.y);
-    explodeAt(world, keg.x, keg.y, 260, 90);
-    world.bodies = world.bodies.filter((b) => b !== keg);
-    spawnPart(world, 'ball', 300, 300);
-    // The status line reports the real topple count and the real balls
-    // left, from the same challenge logic the live game uses — no staged
-    // numbers (SEDANG-1 fix). 72 ticks (0.6 s) freezes the blast while
-    // debris is still visibly flying and the count has genuinely moved.
-    for (let t = 0; t < 72; t++) {
-      stepWorld(world, STEP);
-      updateChallenge(world, state, STEP, rng);
-    }
-  } else {
-    // 'start' and anything else: free play, settled for two seconds.
-    // The balloon goes in last so it is still in frame when the shot lands.
-    const state = buildFreePlay(world, rng);
-    game.challenge = state;
-    runTicks(world, 210);
-    spawnPart(world, 'wheel', 420, 300);
-    spawnPart(world, 'ball', 760, 200);
-    runTicks(world, 30);
+export function getShot(shotId) {
+  const shot = SHOTS.find((s) => s.id === shotId);
+  if (!shot) throw new Error(`unknown shot ${shotId}`);
+  return shot;
+}
+
+export function setupShot(w, shotId) {
+  const shot = getShot(shotId);
+  shot.build(w);
+  if (shot.run) return shot.run(w);
+  let ticks = 0;
+  while (ticks < shot.ticks) {
+    stepWorld(w, 1 / 120);
+    ticks += 1;
   }
-  world.paused = true;
-  game.renderOnce();
+  return ticks;
 }
+
+export { MODES };
