@@ -1,492 +1,772 @@
-// physics.js — one clear job: the 2D rigid-body engine.
-// Circles and oriented boxes, SAT collision, a sequential-impulse solver
-// with warm starting, pin and rope joints, sleeping bodies. No library.
+// GravityWorks — 2D rigid-body engine, written from scratch.
+// Circles + oriented boxes, SAT narrowphase with reference-face clipping,
+// sequential-impulse solver with warm starting, pin + rope joints,
+// sleeping bodies, explosions. Fixed timestep, no external code.
+//
+// A "world" is a plain object: { bodies, joints, contacts, prevContacts,
+// fx, pendingBooms, time, gravity, rng, nextId }.
+
 import { WORLD } from './config.js';
+import { clamp } from './vec.js';
 
-let nextBodyId = 1;
-let nextJointId = 1;
+let bodySeq = 1;
 
-export function makeBody(kind, opts) {
-  const b = {
-    id: nextBodyId++,
-    kind, // 'circle' | 'box'
-    x: opts.x, y: opts.y,
-    vx: 0, vy: 0,
-    angle: opts.angle || 0,
-    av: 0, // angular velocity rad/s
-    w: opts.w || 0, h: opts.h || 0, r: opts.r || 0,
-    mass: 0, invMass: 0, inertia: 0, invI: 0,
-    friction: opts.friction ?? 0.5,
-    restitution: opts.restitution ?? 0.1,
-    material: opts.material || 'wood',
-    isStatic: !!opts.isStatic,
-    sleep: false,
-    sleepTime: 0,
-    label: opts.label || '',
-    data: opts.data || {},
+export function createWorld(rng) {
+  return {
+    bodies: [],
+    joints: [],
+    contacts: [],
+    prevContacts: [],
+    fx: [],
+    pendingBooms: [],
+    time: 0,
+    gravity: WORLD.gravity,
+    rng,
+    nextId: 1,
   };
-  if (!b.isStatic) {
-    const density = opts.density ?? 0.002;
-    if (kind === 'circle') {
-      b.mass = density * Math.PI * b.r * b.r;
-      b.inertia = 0.5 * b.mass * b.r * b.r;
-    } else {
-      b.mass = density * b.w * b.h;
-      b.inertia = (b.mass * (b.w * b.w + b.h * b.h)) / 12;
-    }
-    b.invMass = 1 / b.mass;
-    b.invI = 1 / b.inertia;
+}
+
+// ---------------------------------------------------------------- bodies
+
+export function createBody(opts) {
+  const shape = opts.shape; // { type:'circle', r } or { type:'box', w, h }
+  const mass = opts.static ? 0 : opts.mass || 1;
+  let inertia = 0;
+  if (!opts.static) {
+    if (shape.type === 'circle') inertia = (mass * shape.r * shape.r) / 2;
+    else inertia = (mass * (shape.w * shape.w + shape.h * shape.h)) / 12;
   }
-  return b;
+  const body = {
+    id: bodySeq++,
+    kind: opts.kind || 'part',
+    shape,
+    x: opts.x || 0,
+    y: opts.y || 0,
+    angle: opts.angle || 0,
+    vx: 0,
+    vy: 0,
+    av: 0,
+    mass,
+    invMass: mass > 0 ? 1 / mass : 0,
+    inertia,
+    invInertia: inertia > 0 ? 1 / inertia : 0,
+    restitution: opts.restitution ?? 0.1,
+    friction: opts.friction ?? 0.6,
+    isStatic: !!opts.static,
+    sleeping: false,
+    sleepTime: 0,
+    lift: opts.lift || 0, // >0: buoyant (balloon), fraction of gravity countered
+    motorTorque: 0, // set by the game (cart wheels while testing)
+    exploded: false,
+    noCollide: new Set(), // body ids this body never collides with (welds)
+    data: opts.data || null, // free slot for the game (part id, spawn pos, ...)
+  };
+  return body;
 }
 
-export function bodyVertices(b) {
-  const c = Math.cos(b.angle), s = Math.sin(b.angle);
-  const hw = b.w / 2, hh = b.h / 2;
-  const corners = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]];
-  return corners.map(([lx, ly]) => ({ x: b.x + lx * c - ly * s, y: b.y + lx * s + ly * c }));
+export function addBody(w, body) {
+  w.bodies.push(body);
+  return body;
 }
 
-export function bodyToLocal(b, px, py) {
-  const c = Math.cos(-b.angle), s = Math.sin(-b.angle);
-  const dx = px - b.x, dy = py - b.y;
+export function removeBody(w, body) {
+  w.bodies = w.bodies.filter((b) => b !== body);
+  w.joints = w.joints.filter((j) => j.a !== body && j.b !== body);
+  for (const other of w.bodies) other.noCollide.delete(body.id);
+}
+
+export function wakeBody(w, body) {
+  if (body.isStatic || !body.sleeping) return;
+  body.sleeping = false;
+  body.sleepTime = 0;
+  // Waking one body wakes what it is tied to, one hop.
+  for (const j of w.joints) {
+    const other = j.a === body ? j.b : j.b === body ? j.a : null;
+    if (other && other.sleeping) {
+      other.sleeping = false;
+      other.sleepTime = 0;
+    }
+  }
+}
+
+export function localPoint(body, wx, wy) {
+  const c = Math.cos(-body.angle);
+  const s = Math.sin(-body.angle);
+  const dx = wx - body.x;
+  const dy = wy - body.y;
   return { x: dx * c - dy * s, y: dx * s + dy * c };
 }
 
-export function bodyToWorld(b, lx, ly) {
-  const c = Math.cos(b.angle), s = Math.sin(b.angle);
-  return { x: b.x + lx * c - ly * s, y: b.y + lx * s + ly * c };
+export function worldPoint(body, lx, ly) {
+  const c = Math.cos(body.angle);
+  const s = Math.sin(body.angle);
+  return { x: body.x + lx * c - ly * s, y: body.y + lx * s + ly * c };
 }
 
-function applyImpulse(b, ix, iy, px, py) {
-  if (b.isStatic || b.sleep) return;
-  b.vx += ix * b.invMass;
-  b.vy += iy * b.invMass;
-  const rx = px - b.x, ry = py - b.y;
-  b.av += b.invI * (rx * iy - ry * ix);
+export function bodyTopY(body) {
+  if (body.shape.type === 'circle') return body.y - body.shape.r;
+  const c = Math.abs(Math.cos(body.angle));
+  const s = Math.abs(Math.sin(body.angle));
+  const hy = (body.shape.w / 2) * s + (body.shape.h / 2) * c;
+  return body.y - hy;
 }
 
-function velocityAt(b, px, py) {
-  const rx = px - b.x, ry = py - b.y;
-  return { x: b.vx - b.av * ry, y: b.vy + b.av * rx };
-}
-
-// ---- collision detection: returns {nx, ny, pen, px, py} contacts ----
-
-function circleCircle(a, b) {
-  const dx = b.x - a.x, dy = b.y - a.y;
-  const dist = Math.hypot(dx, dy);
-  const sum = a.r + b.r;
-  if (dist >= sum || dist === 0) return [];
-  const nx = dx / dist, ny = dy / dist;
-  return [{ nx, ny, pen: sum - dist, px: a.x + nx * a.r, py: a.y + ny * a.r }];
-}
-
-function circleBox(circle, box) {
-  const local = bodyToLocal(box, circle.x, circle.y);
-  const hw = box.w / 2, hh = box.h / 2;
-  const cx = Math.max(-hw, Math.min(hw, local.x));
-  const cy = Math.max(-hh, Math.min(hh, local.y));
-  let dx = local.x - cx, dy = local.y - cy;
-  const inside = dx === 0 && dy === 0;
-  if (inside) {
-    // Circle centre inside the box: push out along the smallest axis.
-    const ox = hw - Math.abs(local.x), oy = hh - Math.abs(local.y);
-    if (ox < oy) { dx = local.x > 0 ? ox : -ox; dy = 0; }
-    else { dx = 0; dy = local.y > 0 ? oy : -oy; }
+export function bodyAtPoint(w, x, y) {
+  // Topmost (last drawn) dynamic body containing the point, else any body.
+  for (let i = w.bodies.length - 1; i >= 0; i--) {
+    const b = w.bodies[i];
+    if (b.isStatic) continue;
+    if (pointInBody(b, x, y)) return b;
   }
-  const dist = Math.hypot(dx, dy);
-  if (dist >= circle.r) return [];
-  const c = Math.cos(box.angle), s = Math.sin(box.angle);
-  const nx = (dx * c - dy * s) / (dist || 1);
-  const ny = (dx * s + dy * c) / (dist || 1);
-  const px = circle.x - nx * circle.r;
-  const py = circle.y - ny * circle.r;
-  return [{ nx, ny, pen: circle.r - dist, px, py }];
+  return null;
 }
 
-function projectVertices(verts, ax, ay) {
-  let min = Infinity, max = -Infinity;
-  for (const v of verts) {
-    const d = v.x * ax + v.y * ay;
+function pointInBody(b, x, y) {
+  if (b.shape.type === 'circle') {
+    const dx = x - b.x;
+    const dy = y - b.y;
+    return dx * dx + dy * dy <= b.shape.r * b.shape.r;
+  }
+  const lp = localPoint(b, x, y);
+  return Math.abs(lp.x) <= b.shape.w / 2 && Math.abs(lp.y) <= b.shape.h / 2;
+}
+
+// ---------------------------------------------------------------- joints
+
+// Pin joint: two anchor points (given in world space at creation) held together.
+export function pinJoint(a, b, ax, ay, bx, by, opts = {}) {
+  const joint = {
+    type: 'pin',
+    a,
+    b,
+    la: localPoint(a, ax, ay),
+    lb: localPoint(b, bx, by),
+    beta: opts.beta ?? 0.25,
+    breakForce: opts.breakForce ?? Infinity,
+    collide: opts.collide ?? false,
+    kind: opts.kind || 'pin',
+    jx: 0,
+    jy: 0,
+    broken: false,
+  };
+  if (!joint.collide) {
+    a.noCollide.add(b.id);
+    b.noCollide.add(a.id);
+  }
+  return joint;
+}
+
+// Rope joint: holds two anchors no farther apart than maxLen (slack allowed).
+export function ropeJoint(a, b, ax, ay, bx, by, maxLen, opts = {}) {
+  const joint = {
+    type: 'rope',
+    a,
+    b,
+    la: localPoint(a, ax, ay),
+    lb: localPoint(b, bx, by),
+    maxLen,
+    beta: opts.beta ?? 0.2,
+    breakForce: opts.breakForce ?? 2200,
+    collide: true,
+    kind: 'rope',
+    j: 0,
+    broken: false,
+  };
+  return joint;
+}
+
+export function addJoint(w, joint) {
+  w.joints.push(joint);
+  return joint;
+}
+
+export function removeJoint(w, joint) {
+  w.joints = w.joints.filter((j) => j !== joint);
+  if (joint.type === 'pin' && !joint.collide) {
+    joint.a.noCollide.delete(joint.b.id);
+    joint.b.noCollide.delete(joint.a.id);
+  }
+}
+
+// ---------------------------------------------------------------- collision
+
+function bodyAABB(b) {
+  if (b.shape.type === 'circle') {
+    const r = b.shape.r;
+    return { minX: b.x - r, maxX: b.x + r, minY: b.y - r, maxY: b.y + r };
+  }
+  const c = Math.abs(Math.cos(b.angle));
+  const s = Math.abs(Math.sin(b.angle));
+  const hx = (b.shape.w / 2) * c + (b.shape.h / 2) * s;
+  const hy = (b.shape.w / 2) * s + (b.shape.h / 2) * c;
+  return { minX: b.x - hx, maxX: b.x + hx, minY: b.y - hy, maxY: b.y + hy };
+}
+
+function boxCorners(b) {
+  const c = Math.cos(b.angle);
+  const s = Math.sin(b.angle);
+  const hw = b.shape.w / 2;
+  const hh = b.shape.h / 2;
+  const pts = [
+    { x: -hw, y: -hh },
+    { x: hw, y: -hh },
+    { x: hw, y: hh },
+    { x: -hw, y: hh },
+  ];
+  return pts.map((p) => ({ x: b.x + p.x * c - p.y * s, y: b.y + p.x * s + p.y * c }));
+}
+
+function projectOnto(corners, ax, ay) {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const p of corners) {
+    const d = p.x * ax + p.y * ay;
     if (d < min) min = d;
     if (d > max) max = d;
   }
   return { min, max };
 }
 
-function clipEdge(points, nx, ny, offset) {
-  // Keep points with dot(n, p) <= offset (Sutherland-Hodgman, one plane).
+function clipSegment(p1, p2, nx, ny, offset) {
+  // Keep the part of segment p1->p2 with dot(p, n) <= offset.
+  const d1 = p1.x * nx + p1.y * ny - offset;
+  const d2 = p2.x * nx + p2.y * ny - offset;
   const out = [];
-  for (let i = 0; i < points.length; i++) {
-    const p = points[i];
-    const q = points[(i + 1) % points.length];
-    const dp = p.x * nx + p.y * ny - offset;
-    const dq = q.x * nx + q.y * ny - offset;
-    if (dp <= 0) out.push(p);
-    if ((dp <= 0) !== (dq <= 0)) {
-      const t = dp / (dp - dq);
-      out.push({ x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t });
-    }
+  if (d1 <= 0) out.push(p1);
+  if (d2 <= 0) out.push(p2);
+  if (d1 * d2 < 0) {
+    const t = d1 / (d1 - d2);
+    out.push({ x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t });
   }
   return out;
 }
 
-function boxBox(a, b) {
-  const vertsA = bodyVertices(a);
-  const vertsB = bodyVertices(b);
-  // Axes carry their owner: the reference face belongs to the box whose
-  // face normal is the axis of least penetration, and the collision normal
-  // points from that box toward the other one.
-  let bestPen = Infinity;
-  let bestAxis = null;
-  let bestOwner = null;
-  for (const [owner, other] of [[a, b], [b, a]]) {
-    const c = Math.cos(owner.angle), s = Math.sin(owner.angle);
-    for (const ax of [{ x: c, y: s }, { x: -s, y: c }]) {
-      const po = projectVertices(bodyVertices(owner), ax.x, ax.y);
-      const pt = projectVertices(bodyVertices(other), ax.x, ax.y);
-      const overlap = Math.min(po.max, pt.max) - Math.max(po.min, pt.min);
-      if (overlap <= 0) return [];
-      if (overlap < bestPen) {
-        bestPen = overlap;
-        bestAxis = ax;
-        bestOwner = owner;
-      }
+// Returns contact points [{x, y, pen}] with normal (nx, ny) from A to B, or null.
+function collideBoxBox(a, b) {
+  const cornersA = boxCorners(a);
+  const cornersB = boxCorners(b);
+  const axes = [
+    { x: Math.cos(a.angle), y: Math.sin(a.angle), owner: 'a', half: a.shape.w / 2 },
+    { x: -Math.sin(a.angle), y: Math.cos(a.angle), owner: 'a', half: a.shape.h / 2 },
+    { x: Math.cos(b.angle), y: Math.sin(b.angle), owner: 'b', half: b.shape.w / 2 },
+    { x: -Math.sin(b.angle), y: Math.cos(b.angle), owner: 'b', half: b.shape.h / 2 },
+  ];
+  let best = null;
+  for (const ax of axes) {
+    const pa = projectOnto(cornersA, ax.x, ax.y);
+    const pb = projectOnto(cornersB, ax.x, ax.y);
+    const overlap = Math.min(pa.max, pb.max) - Math.max(pa.min, pb.min);
+    if (overlap <= 0) return null;
+    if (!best || overlap < best.overlap) best = { overlap, axis: ax };
+  }
+  // Reference face: the face of the owner body whose axis won, facing the other.
+  const refIsA = best.axis.owner === 'a';
+  const ref = refIsA ? a : b;
+  const inc = refIsA ? b : a;
+  let nx = best.axis.x;
+  let ny = best.axis.y;
+  // Face normal must point from ref toward inc.
+  const toInc = { x: inc.x - ref.x, y: inc.y - ref.y };
+  if (nx * toInc.x + ny * toInc.y < 0) {
+    nx = -nx;
+    ny = -ny;
+  }
+  const tx = -ny;
+  const ty = nx;
+  const refHalf = best.axis.half;
+  const refTangentHalf = refIsA
+    ? best.axis === axes[0] ? ref.shape.h / 2 : ref.shape.w / 2
+    : best.axis === axes[2] ? ref.shape.h / 2 : ref.shape.w / 2;
+  const faceCenter = {
+    x: ref.x + nx * refHalf,
+    y: ref.y + ny * refHalf,
+  };
+  // Incident face: the face of inc whose outward normal is most anti-parallel.
+  const incAxes = [
+    { x: Math.cos(inc.angle), y: Math.sin(inc.angle), half: inc.shape.w / 2 },
+    { x: -Math.sin(inc.angle), y: Math.cos(inc.angle), half: inc.shape.h / 2 },
+  ];
+  let incAxis = incAxes[0];
+  let incDot = Infinity;
+  for (const cand of [...incAxes, ...incAxes.map((q) => ({ x: -q.x, y: -q.y, half: q.half }))]) {
+    const d = cand.x * nx + cand.y * ny;
+    if (d < incDot) {
+      incDot = d;
+      incAxis = cand;
     }
   }
-  const other = bestOwner === a ? b : a;
-  // Owner normal: from the owner toward the other box. The reference face
-  // is the owner's face most along it; the pair normal points from a to b.
-  const toOther = { x: other.x - bestOwner.x, y: other.y - bestOwner.y };
-  let onx = bestAxis.x, ony = bestAxis.y;
-  if (toOther.x * onx + toOther.y * ony < 0) { onx = -onx; ony = -ony; }
-  const nx = bestOwner === a ? onx : -onx;
-  const ny = bestOwner === a ? ony : -ony;
-  const refVerts = bestOwner === a ? vertsA : vertsB;
-  const incVerts = bestOwner === a ? vertsB : vertsA;
-  // Reference face: the owner's two vertices most along the owner normal.
-  let maxDot = -Infinity;
-  let face = [];
-  for (const v of refVerts) {
-    const d = v.x * onx + v.y * ony;
-    if (d > maxDot + 0.001) { maxDot = d; face = [v]; }
-    else if (d > maxDot - 0.001) face.push(v);
-  }
-  if (face.length < 2) return [];
-  // Clip the incident face against the reference face's side planes.
-  const tx = -ony, ty = onx; // tangent along the face
-  const refCentre = { x: (face[0].x + face[1].x) / 2, y: (face[0].y + face[1].y) / 2 };
-  const halfLen = Math.hypot(face[1].x - face[0].x, face[1].y - face[0].y) / 2;
-  let clipped = clipEdge(incVerts, tx, ty, refCentre.x * tx + refCentre.y * ty + halfLen);
-  clipped = clipEdge(clipped, -tx, -ty, -(refCentre.x * tx + refCentre.y * ty) + halfLen);
-  const contacts = [];
-  const refPlane = refCentre.x * onx + refCentre.y * ony;
+  const ic = { x: inc.x + incAxis.x * incAxis.half, y: inc.y + incAxis.y * incAxis.half };
+  const itx = -incAxis.y;
+  const ity = incAxis.x;
+  // Tangent half-length: if the incident face normal is inc's u-axis, the
+  // face runs along v, so its half-length is h/2; else w/2.
+  const uDot = Math.abs(incAxis.x * Math.cos(inc.angle) + incAxis.y * Math.sin(inc.angle));
+  const iHalf = uDot > 0.5 ? inc.shape.h / 2 : inc.shape.w / 2;
+  const seg = [
+    { x: ic.x + itx * iHalf, y: ic.y + ity * iHalf },
+    { x: ic.x - itx * iHalf, y: ic.y - ity * iHalf },
+  ];
+  // Clip against the ref face's side planes.
+  const off1 = faceCenter.x * tx + faceCenter.y * ty + refTangentHalf;
+  const off2 = -(faceCenter.x * tx + faceCenter.y * ty) + refTangentHalf;
+  let clipped = clipSegment(seg[0], seg[1], tx, ty, off1);
+  if (clipped.length < 2) return null;
+  clipped = clipSegment(clipped[0], clipped[1], -tx, -ty, off2);
+  if (clipped.length === 0) return null;
+  const points = [];
   for (const p of clipped) {
-    const depth = refPlane - (p.x * onx + p.y * ony);
-    if (depth > -0.5) contacts.push({ nx, ny, pen: Math.max(0, depth), px: p.x, py: p.y });
+    const sep = (p.x - faceCenter.x) * nx + (p.y - faceCenter.y) * ny;
+    if (sep <= 0.5) points.push({ x: p.x, y: p.y, pen: -sep });
   }
-  if (contacts.length === 0) {
-    // Fallback: midpoint contact so the pair still separates.
-    contacts.push({ nx, ny, pen: bestPen, px: (a.x + b.x) / 2, py: (a.y + b.y) / 2 });
+  if (points.length === 0) return null;
+  // Normal must point from A to B.
+  if (!refIsA) {
+    nx = -nx;
+    ny = -ny;
   }
-  return contacts;
+  return { nx, ny, points };
 }
 
-export function collide(a, b) {
-  if (a.kind === 'circle' && b.kind === 'circle') return circleCircle(a, b);
-  if (a.kind === 'circle' && b.kind === 'box') return circleBox(a, b).map((c) => ({ ...c, nx: -c.nx, ny: -c.ny }));
-  if (a.kind === 'box' && b.kind === 'circle') return circleBox(b, a);
-  return boxBox(a, b);
+function collideCircleBox(circle, box) {
+  const lp = localPoint(box, circle.x, circle.y);
+  const hw = box.shape.w / 2;
+  const hh = box.shape.h / 2;
+  const cx = clamp(lp.x, -hw, hw);
+  const cy = clamp(lp.y, -hh, hh);
+  const inside = cx === lp.x && cy === lp.y;
+  let nx;
+  let ny;
+  let pen;
+  let px;
+  let py;
+  if (inside) {
+    const dx = hw - Math.abs(lp.x);
+    const dy = hh - Math.abs(lp.y);
+    const c = Math.cos(box.angle);
+    const s = Math.sin(box.angle);
+    if (dx < dy) {
+      const sign = lp.x >= 0 ? 1 : -1;
+      nx = sign * c;
+      ny = sign * s;
+      pen = dx + circle.shape.r;
+      const face = worldPoint(box, sign * hw, lp.y);
+      px = face.x;
+      py = face.y;
+    } else {
+      const sign = lp.y >= 0 ? 1 : -1;
+      nx = -sign * s;
+      ny = sign * c;
+      pen = dy + circle.shape.r;
+      const face = worldPoint(box, lp.x, sign * hh);
+      px = face.x;
+      py = face.y;
+    }
+  } else {
+    const closest = worldPoint(box, cx, cy);
+    let dx = circle.x - closest.x;
+    let dy = circle.y - closest.y;
+    const d = Math.hypot(dx, dy);
+    if (d >= circle.shape.r) return null;
+    if (d < 1e-6) {
+      dx = 0;
+      dy = -1;
+    } else {
+      dx /= d;
+      dy /= d;
+    }
+    nx = dx;
+    ny = dy;
+    pen = circle.shape.r - d;
+    px = closest.x;
+    py = closest.y;
+  }
+  return { nx, ny, points: [{ x: px, y: py, pen }] };
 }
 
-// ---- joints ----
-
-export function makePinJoint(a, b, ax, ay, bx, by, breakForce) {
-  return { id: nextJointId++, type: 'pin', a, b, ax, ay, bx, by, breakForce: breakForce ?? 6000, broken: false, impulse: 0 };
-}
-
-export function makeRopeJoint(a, b, ax, ay, bx, by, restLength, breakForce) {
-  return { id: nextJointId++, type: 'rope', a, b, ax, ay, bx, by, restLength, breakForce: breakForce ?? 3000, broken: false, impulse: 0 };
-}
-
-// ---- world ----
-
-export function makeWorld(opts = {}) {
+function collideCircleCircle(a, b) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const d = Math.hypot(dx, dy);
+  const rSum = a.shape.r + b.shape.r;
+  if (d >= rSum || d < 1e-9) {
+    if (d < 1e-9) return { nx: 1, ny: 0, points: [{ x: a.x + a.shape.r, y: a.y, pen: rSum }] };
+    return null;
+  }
+  const nx = dx / d;
+  const ny = dy / d;
   return {
-    bodies: [],
-    joints: [],
-    particles: [],
-    gravity: opts.gravity ?? WORLD.gravity,
-    gravityScale: 1,
-    wind: 0,
-    time: 0,
-    contacts: new Map(), // pair key -> [{px,py,nx,ny,jn,jt}] warm-start data
-    onImpact: opts.onImpact || null, // (bodyA, bodyB, speed, x, y) => void
-    onExplode: opts.onExplode || null,
-    paused: false,
+    nx,
+    ny,
+    points: [{ x: a.x + nx * (a.shape.r - (rSum - d) / 2), y: a.y + ny * (a.shape.r - (rSum - d) / 2), pen: rSum - d }],
   };
 }
 
-export function addBody(world, body) {
-  world.bodies.push(body);
-  return body;
+// One contact manifold between bodies a and b; normal points from a to b.
+function narrowphase(a, b) {
+  if (a.noCollide.has(b.id) || b.noCollide.has(a.id)) return null;
+  const aa = bodyAABB(a);
+  const ab = bodyAABB(b);
+  if (aa.maxX < ab.minX || ab.maxX < aa.minX || aa.maxY < ab.minY || ab.maxY < aa.minY) return null;
+  const ta = a.shape.type;
+  const tb = b.shape.type;
+  let hit = null;
+  if (ta === 'box' && tb === 'box') hit = collideBoxBox(a, b);
+  else if (ta === 'circle' && tb === 'box') {
+    hit = collideCircleBox(a, b);
+    if (hit) {
+      hit.nx = -hit.nx;
+      hit.ny = -hit.ny;
+    }
+  } else if (ta === 'box' && tb === 'circle') hit = collideCircleBox(b, a);
+  else hit = collideCircleCircle(a, b);
+  if (!hit) return null;
+  return { a, b, nx: hit.nx, ny: hit.ny, points: hit.points };
 }
 
-export function removeBody(world, body) {
-  world.bodies = world.bodies.filter((b) => b !== body);
-  world.joints = world.joints.filter((j) => j.a !== body && j.b !== body);
-  for (const key of [...world.contacts.keys()]) {
-    if (key.startsWith(`${body.id}:`) || key.endsWith(`:${body.id}`)) world.contacts.delete(key);
+// ---------------------------------------------------------------- solver
+
+function pointVelocity(b, px, py) {
+  const rx = px - b.x;
+  const ry = py - b.y;
+  return { x: b.vx - b.av * ry, y: b.vy + b.av * rx };
+}
+
+function applyImpulse(b, px, py, ix, iy) {
+  if (b.isStatic || b.invMass === 0) return;
+  b.vx += ix * b.invMass;
+  b.vy += iy * b.invMass;
+  const rx = px - b.x;
+  const ry = py - b.y;
+  b.av += b.invInertia * (rx * iy - ry * ix);
+}
+
+function prepareContact(c) {
+  const { a, b } = c;
+  const e = Math.max(a.restitution, b.restitution);
+  const mu = Math.sqrt(a.friction * b.friction);
+  c.mu = mu;
+  c.pts = c.points.map((p) => {
+    const rA = { x: p.x - a.x, y: p.y - a.y };
+    const rB = { x: p.x - b.x, y: p.y - b.y };
+    const rnA = rA.x * c.ny - rA.y * c.nx;
+    const rnB = rB.x * c.ny - rB.y * c.nx;
+    // Tangential moment arm is dot(r, n): v_t from spin is w * dot(r, n).
+    const rtA = rA.x * c.nx + rA.y * c.ny;
+    const rtB = rB.x * c.nx + rB.y * c.ny;
+    const massN =
+      1 / (a.invMass + b.invMass + a.invInertia * rnA * rnA + b.invInertia * rnB * rnB);
+    const massT =
+      1 / (a.invMass + b.invMass + a.invInertia * rtA * rtA + b.invInertia * rtB * rtB);
+    // Restitution bias from the pre-solve approach velocity.
+    const va = pointVelocity(a, p.x, p.y);
+    const vb = pointVelocity(b, p.x, p.y);
+    const vn0 = (vb.x - va.x) * c.nx + (vb.y - va.y) * c.ny;
+    const bias = vn0 < -80 ? -e * vn0 : 0;
+    return { x: p.x, y: p.y, pen: p.pen, rA, rB, massN, massT, bias, jn: 0, jt: 0 };
+  });
+  // Warm start: reuse accumulated impulses from the previous step's nearest point.
+  const key = a.id < b.id ? `${a.id}-${b.id}` : `${b.id}-${a.id}`;
+  const prev = c.world.prevMap.get(key);
+  if (prev) {
+    for (const pt of c.pts) {
+      let bestPt = null;
+      let bestD = 12;
+      for (const pp of prev) {
+        const d = Math.hypot(pt.x - pp.x, pt.y - pp.y);
+        if (d < bestD) {
+          bestD = d;
+          bestPt = pp;
+        }
+      }
+      if (bestPt) {
+        pt.jn = bestPt.jn;
+        pt.jt = bestPt.jt;
+        const ix = c.nx * pt.jn + -c.ny * pt.jt;
+        const iy = c.ny * pt.jn + c.nx * pt.jt;
+        applyImpulse(a, pt.x, pt.y, -ix, -iy);
+        applyImpulse(b, pt.x, pt.y, ix, iy);
+      }
+    }
   }
 }
 
-export function addJoint(world, joint) {
-  world.joints.push(joint);
-  return joint;
-}
-
-function pairKey(a, b) {
-  return a.id < b.id ? `${a.id}:${b.id}` : `${b.id}:${a.id}`;
-}
-
-function solveJoint(world, j, dt) {
-  if (j.broken) return;
-  const a = j.a, b = j.b;
-  const pa = bodyToWorld(a, j.ax, j.ay);
-  const pb = bodyToWorld(b, j.bx, j.by);
-  let dx = pb.x - pa.x, dy = pb.y - pa.y;
-  const dist = Math.hypot(dx, dy);
-  if (dist === 0) return;
-  dx /= dist; dy /= dist;
-  if (j.type === 'rope' && dist <= j.restLength) return; // rope only pulls, never pushes
-  const target = j.type === 'rope' ? dist - j.restLength : dist;
-  const va = velocityAt(a, pa.x, pa.y);
-  const vb = velocityAt(b, pb.x, pb.y);
-  const rvx = vb.x - va.x, rvy = vb.y - va.y;
-  const relVel = rvx * dx + rvy * dy;
-  const ra = { x: pa.x - a.x, y: pa.y - a.y };
-  const rb = { x: pb.x - b.x, y: pb.y - b.y };
-  const rnA = ra.x * dy - ra.y * dx;
-  const rnB = rb.x * dy - rb.y * dx;
-  const effMass = 1 / (a.invMass + b.invMass + a.invI * rnA * rnA + b.invI * rnB * rnB);
-  const bias = (0.25 / dt) * target;
-  let lambda = -(relVel + bias) * effMass;
-  if (j.type === 'rope') lambda = Math.min(0, lambda); // rope: pull together only, never push apart
-  j.impulse += Math.abs(lambda);
-  if (j.impulse > j.breakForce * dt * 60) {
-    j.broken = true;
-    return;
+function solveContact(c) {
+  const { a, b } = c;
+  const tx = -c.ny;
+  const ty = c.nx;
+  for (const pt of c.pts) {
+    const va = pointVelocity(a, pt.x, pt.y);
+    const vb = pointVelocity(b, pt.x, pt.y);
+    const rvx = vb.x - va.x;
+    const rvy = vb.y - va.y;
+    // Normal.
+    const vn = rvx * c.nx + rvy * c.ny;
+    let lambda = pt.massN * (-(vn - pt.bias));
+    const jnOld = pt.jn;
+    pt.jn = Math.max(0, pt.jn + lambda);
+    lambda = pt.jn - jnOld;
+    applyImpulse(a, pt.x, pt.y, -c.nx * lambda, -c.ny * lambda);
+    applyImpulse(b, pt.x, pt.y, c.nx * lambda, c.ny * lambda);
+    // Friction (Coulomb, capped by the normal impulse).
+    const va2 = pointVelocity(a, pt.x, pt.y);
+    const vb2 = pointVelocity(b, pt.x, pt.y);
+    const vt = (vb2.x - va2.x) * tx + (vb2.y - va2.y) * ty;
+    let lambdaT = pt.massT * -vt;
+    const jtOld = pt.jt;
+    const maxFriction = c.mu * pt.jn;
+    pt.jt = clamp(pt.jt + lambdaT, -maxFriction, maxFriction);
+    lambdaT = pt.jt - jtOld;
+    applyImpulse(a, pt.x, pt.y, -tx * lambdaT, -ty * lambdaT);
+    applyImpulse(b, pt.x, pt.y, tx * lambdaT, ty * lambdaT);
   }
-  applyImpulse(a, -lambda * dx, -lambda * dy, pa.x, pa.y);
-  applyImpulse(b, lambda * dx, lambda * dy, pb.x, pb.y);
 }
 
-export function stepWorld(world, dt) {
-  if (world.paused) return;
-  world.time += dt;
-  const g = world.gravity * world.gravityScale;
+function prepareJoint(j, dt) {
+  const pa = worldPoint(j.a, j.la.x, j.la.y);
+  const pb = worldPoint(j.b, j.lb.x, j.lb.y);
+  j.pa = pa;
+  j.pb = pb;
+  if (j.type === 'pin') {
+    const cx = pb.x - pa.x;
+    const cy = pb.y - pa.y;
+    const k = 1 / dt;
+    j.biasX = cx * j.beta * k;
+    j.biasY = cy * j.beta * k;
+    const rA = { x: pa.x - j.a.x, y: pa.y - j.a.y };
+    const rB = { x: pb.x - j.b.x, y: pb.y - j.b.y };
+    j.rA = rA;
+    j.rB = rB;
+    const im = j.a.invMass + j.b.invMass;
+    const k11 = im + j.a.invInertia * rA.y * rA.y + j.b.invInertia * rB.y * rB.y;
+    const k12 = -(j.a.invInertia * rA.x * rA.y + j.b.invInertia * rB.x * rB.y);
+    const k22 = im + j.a.invInertia * rA.x * rA.x + j.b.invInertia * rB.x * rB.x;
+    const det = k11 * k22 - k12 * k12;
+    j.invDet = det > 1e-9 ? 1 / det : 0;
+    j.k11 = k11;
+    j.k12 = k12;
+    j.k22 = k22;
+    // Warm start.
+    applyImpulse(j.a, pa.x, pa.y, -j.jx, -j.jy);
+    applyImpulse(j.b, pb.x, pb.y, j.jx, j.jy);
+  } else {
+    const dx = pb.x - pa.x;
+    const dy = pb.y - pa.y;
+    const dist = Math.hypot(dx, dy);
+    j.axisX = dist > 1e-6 ? dx / dist : 1;
+    j.axisY = dist > 1e-6 ? dy / dist : 0;
+    j.slack = dist - j.maxLen;
+    const rA = { x: pa.x - j.a.x, y: pa.y - j.a.y };
+    const rB = { x: pb.x - j.b.x, y: pb.y - j.b.y };
+    j.rA = rA;
+    j.rB = rB;
+    const rnA = rA.x * j.axisY - rA.y * j.axisX;
+    const rnB = rB.x * j.axisY - rB.y * j.axisX;
+    j.mass = 1 / (j.a.invMass + j.b.invMass + j.a.invInertia * rnA * rnA + j.b.invInertia * rnB * rnB);
+    applyImpulse(j.a, pa.x, pa.y, -j.axisX * j.j, -j.axisY * j.j);
+    applyImpulse(j.b, pb.x, pb.y, j.axisX * j.j, j.axisY * j.j);
+  }
+}
+
+function solveJoint(j, dt) {
+  if (j.type === 'pin') {
+    const va = pointVelocity(j.a, j.pa.x, j.pa.y);
+    const vb = pointVelocity(j.b, j.pb.x, j.pb.y);
+    const rvx = vb.x - va.x + j.biasX;
+    const rvy = vb.y - va.y + j.biasY;
+    // lambda = K^-1 * (-rv)
+    const lx = j.invDet * (j.k22 * -rvx - j.k12 * -rvy);
+    const ly = j.invDet * (-j.k12 * -rvx + j.k11 * -rvy);
+    j.jx += lx;
+    j.jy += ly;
+    applyImpulse(j.a, j.pa.x, j.pa.y, -lx, -ly);
+    applyImpulse(j.b, j.pb.x, j.pb.y, lx, ly);
+  } else {
+    if (j.slack <= 0) return;
+    const va = pointVelocity(j.a, j.pa.x, j.pa.y);
+    const vb = pointVelocity(j.b, j.pb.x, j.pb.y);
+    const vn = (vb.x - va.x) * j.axisX + (vb.y - va.y) * j.axisY;
+    const bias = (j.beta / dt) * j.slack;
+    let lambda = j.mass * (-(vn + bias));
+    const jOld = j.j;
+    j.j = Math.max(0, j.j + lambda);
+    lambda = j.j - jOld;
+    applyImpulse(j.a, j.pa.x, j.pa.y, -j.axisX * lambda, -j.axisY * lambda);
+    applyImpulse(j.b, j.pb.x, j.pb.y, j.axisX * lambda, j.axisY * lambda);
+  }
+}
+
+// ---------------------------------------------------------------- stepping
+
+export function applyExplosion(w, x, y, radius, power) {
+  w.fx.push({ type: 'boom', x, y, radius });
+  for (const b of w.bodies) {
+    if (b.isStatic) continue;
+    const dx = b.x - x;
+    const dy = b.y - y;
+    const d = Math.hypot(dx, dy);
+    const reach = radius + (b.shape.type === 'circle' ? b.shape.r : 30);
+    if (d > reach) continue;
+    const f = 1 - d / reach;
+    const nx = d > 1e-6 ? dx / d : 0;
+    const ny = d > 1e-6 ? dy / d : -1;
+    wakeBody(w, b);
+    b.vx += nx * power * f;
+    b.vy += (ny * power - power * 0.35) * f;
+    b.av += (w.rng() - 0.5) * 6 * f;
+    if (b.kind === 'keg' && !b.exploded) {
+      b.exploded = true;
+      w.pendingBooms.push({ x: b.x, y: b.y, t: 0.12 });
+    }
+  }
+}
+
+export function stepWorld(w, dt) {
+  w.time += dt;
+  const g = w.gravity;
+
+  // Delayed chain explosions.
+  for (const boom of w.pendingBooms) boom.t -= dt;
+  const due = w.pendingBooms.filter((b) => b.t <= 0);
+  w.pendingBooms = w.pendingBooms.filter((b) => b.t > 0);
+  for (const boom of due) {
+    // Remove the keg body that triggered it (it burst).
+    const keg = w.bodies.find(
+      (b) => b.kind === 'keg' && !b.isStatic && Math.hypot(b.x - boom.x, b.y - boom.y) < 40,
+    );
+    if (keg) removeBody(w, keg);
+    applyExplosion(w, boom.x, boom.y, 260, 900);
+  }
 
   // Integrate forces.
-  for (const b of world.bodies) {
-    if (b.isStatic || b.sleep) continue;
-    b.vy += g * dt;
-    if (b.material === 'balloon') b.vy -= g * 1.55 * dt; // balloons float
-    if (world.wind !== 0) b.vx += world.wind * dt;
-    // Balloons bob against a soft ceiling instead of leaving the scene.
-    if (b.material === 'balloon' && b.y < 80 && b.vy < 0) {
-      b.y = 80;
-      b.vy = Math.abs(b.vy) * 0.2;
+  for (const b of w.bodies) {
+    if (b.isStatic || b.sleeping) continue;
+    b.vy += g * (1 - b.lift) * dt;
+    b.vx *= 1 - 0.04 * dt;
+    b.vy *= 1 - 0.01 * dt;
+    b.av *= 1 - 0.15 * dt;
+    if (b.motorTorque) {
+      b.av += b.motorTorque * b.invInertia * dt;
+      if (b.av > 12) b.av = 12;
+      if (b.av < -12) b.av = -12;
     }
-    // Light air drag keeps chaos fair and stable.
-    b.vx *= (1 - 0.02 * dt * 60 * 0.016);
-    b.vy *= (1 - 0.005 * dt * 60 * 0.016);
+    // Balloon ceiling.
+    if (b.lift > 0 && b.y < 70) {
+      b.y = 70;
+      if (b.vy < 0) b.vy = 0;
+    }
+  }
+
+  // Broad + narrow phase.
+  const bodies = w.bodies;
+  const contacts = [];
+  for (let i = 0; i < bodies.length; i++) {
+    const a = bodies[i];
+    for (let j = i + 1; j < bodies.length; j++) {
+      const b = bodies[j];
+      if (a.isStatic && b.isStatic) continue;
+      if (a.sleeping && b.sleeping) continue;
+      const c = narrowphase(a, b);
+      if (!c) continue;
+      // A fast body wakes a sleeping one it hits.
+      const va = pointVelocity(a, c.points[0].x, c.points[0].y);
+      const vb = pointVelocity(b, c.points[0].x, c.points[0].y);
+      const vn = (vb.x - va.x) * c.nx + (vb.y - va.y) * c.ny;
+      if (vn < -60) {
+        if (a.sleeping) wakeBody(w, a);
+        if (b.sleeping) wakeBody(w, b);
+        w.fx.push({ type: 'impact', x: c.points[0].x, y: c.points[0].y, strength: -vn });
+      }
+      c.world = w;
+      contacts.push(c);
+    }
+  }
+  w.contacts = contacts;
+
+  // Warm-start map from the previous step.
+  w.prevMap = new Map();
+  for (const pc of w.prevContacts) {
+    w.prevMap.set(pc.key, pc.pts);
+  }
+  for (const c of contacts) prepareContact(c);
+  for (const j of w.joints) prepareJoint(j, dt);
+
+  // Velocity iterations: contacts + joints together.
+  for (let iter = 0; iter < 10; iter++) {
+    for (const c of contacts) solveContact(c);
+    for (const j of w.joints) solveJoint(j, dt);
+  }
+
+  // Integrate positions.
+  for (const b of bodies) {
+    if (b.isStatic || b.sleeping) continue;
     b.x += b.vx * dt;
     b.y += b.vy * dt;
     b.angle += b.av * dt;
-    b.av *= (1 - 0.05 * dt * 60 * 0.016);
   }
 
-  // Broad phase: brute force is fine at our body counts (<= 220).
-  // Bodies joined by a pin weld never collide — except a beam welded to a
-  // crate or the ground (joint.collide): there the face contact carries the
-  // beam's weight, and a contact between two welded planks would fight its
-  // own pins to death, so beam-to-beam welds still skip collision.
-  const weldedPairs = new Set();
-  for (const j of world.joints) {
-    if (j.type === 'pin' && !j.collide) weldedPairs.add(pairKey(j.a, j.b));
-  }
-  const pairs = [];
-  const bodies = world.bodies;
-  for (let i = 0; i < bodies.length; i++) {
-    for (let k = i + 1; k < bodies.length; k++) {
-      const a = bodies[i], c = bodies[k];
-      if (a.isStatic && c.isStatic) continue;
-      if (a.sleep && c.sleep) continue;
-      if (weldedPairs.has(pairKey(a, c))) continue;
-      // Cheap AABB reject.
-      const ra = a.kind === 'circle' ? a.r : Math.hypot(a.w, a.h) / 2;
-      const rc = c.kind === 'circle' ? c.r : Math.hypot(c.w, c.h) / 2;
-      if (Math.abs(a.x - c.x) > ra + rc || Math.abs(a.y - c.y) > ra + rc) continue;
-      pairs.push([a, c]);
+  // Positional correction (Baumgarte-lite, linear only).
+  for (const c of contacts) {
+    const { a, b } = c;
+    const totalInv = a.invMass + b.invMass;
+    if (totalInv === 0) continue;
+    for (const pt of c.pts) {
+      const corr = Math.max(0, pt.pen - 0.5) * 0.4;
+      if (corr <= 0) continue;
+      const ax = -c.nx * corr * (a.invMass / totalInv);
+      const ay = -c.ny * corr * (a.invMass / totalInv);
+      const bx = c.nx * corr * (b.invMass / totalInv);
+      const by = c.ny * corr * (b.invMass / totalInv);
+      a.x += ax;
+      a.y += ay;
+      b.x += bx;
+      b.y += by;
     }
   }
 
-  // Narrow phase + warm-started sequential impulses.
-  const seen = new Set();
-  for (const [a, b] of pairs) {
-    const key = pairKey(a, b);
-    seen.add(key);
-    const contacts = collide(a, b);
-    if (contacts.length === 0) {
-      world.contacts.delete(key);
-      continue;
-    }
-    const stored = world.contacts.get(key) || [];
-    const fresh = contacts.map((c, idx) => ({
-      ...c,
-      jn: stored[idx] ? stored[idx].jn : 0,
-      jt: stored[idx] ? stored[idx].jt : 0,
-    }));
-    world.contacts.set(key, fresh);
-    const restitution = Math.max(a.restitution, b.restitution);
-    const friction = Math.sqrt(a.friction * b.friction);
-    // Warm start: re-apply last step's accumulated impulses before solving,
-    // so a stack does not have to rebuild its support every step.
-    for (const c of fresh) {
-      if (c.jn === 0 && c.jt === 0) continue;
-      const tx = -c.ny, ty = c.nx;
-      const ix = c.jn * c.nx + c.jt * tx;
-      const iy = c.jn * c.ny + c.jt * ty;
-      applyImpulse(a, -ix, -iy, c.px, c.py);
-      applyImpulse(b, ix, iy, c.px, c.py);
-    }
-    // One velocity target per contact for the whole step: Baumgarte
-    // separation from the overlap, plus restitution on a hard approach.
-    // It must be used in EVERY solver iteration — using it only in the
-    // first lets the later iterations cancel the correction.
-    for (const c of fresh) {
-      const va = velocityAt(a, c.px, c.py);
-      const vb = velocityAt(b, c.px, c.py);
-      const vn0 = (vb.x - va.x) * c.nx + (vb.y - va.y) * c.ny;
-      c.bias = (WORLD.baumgarte / dt) * Math.max(0, c.pen - WORLD.slop);
-      if (vn0 < -WORLD.restitutionThreshold) c.bias += -vn0 * restitution;
-    }
-    for (let iter = 0; iter < WORLD.solverIterations; iter++) {
-      for (const c of fresh) {
-        const va = velocityAt(a, c.px, c.py);
-        const vb = velocityAt(b, c.px, c.py);
-        const rvx = vb.x - va.x, rvy = vb.y - va.y;
-        const vn = rvx * c.nx + rvy * c.ny;
-        const ra = { x: c.px - a.x, y: c.py - a.y };
-        const rb = { x: c.px - b.x, y: c.py - b.y };
-        const rnA = ra.x * c.ny - ra.y * c.nx;
-        const rnB = rb.x * c.ny - rb.y * c.nx;
-        const kn = a.invMass + b.invMass + a.invI * rnA * rnA + b.invI * rnB * rnB;
-        // Normal impulse: drive the pair toward the target separation speed.
-        let djn = (c.bias - vn) / kn;
-        const oldJn = c.jn;
-        c.jn = Math.max(0, oldJn + djn);
-        djn = c.jn - oldJn;
-        applyImpulse(a, -djn * c.nx, -djn * c.ny, c.px, c.py);
-        applyImpulse(b, djn * c.nx, djn * c.ny, c.px, c.py);
-        // Friction impulse, clamped by the normal impulse.
-        const tx = -c.ny, ty = c.nx;
-        const va2 = velocityAt(a, c.px, c.py);
-        const vb2 = velocityAt(b, c.px, c.py);
-        const vt = (vb2.x - va2.x) * tx + (vb2.y - va2.y) * ty;
-        const rtA = ra.x * ty - ra.y * tx;
-        const rtB = rb.x * ty - rb.y * tx;
-        const kt = a.invMass + b.invMass + a.invI * rtA * rtA + b.invI * rtB * rtB;
-        let djt = -vt / kt;
-        const maxFriction = friction * c.jn;
-        const oldJt = c.jt;
-        c.jt = Math.max(-maxFriction, Math.min(maxFriction, oldJt + djt));
-        djt = c.jt - oldJt;
-        applyImpulse(a, -djt * tx, -djt * ty, c.px, c.py);
-        applyImpulse(b, djt * tx, djt * ty, c.px, c.py);
+  // Kegs that took a hard hit burst.
+  for (const c of contacts) {
+    for (const pt of c.pts) {
+      if (pt.jn > 320) {
+        for (const body of [c.a, c.b]) {
+          if (body.kind === 'keg' && !body.exploded && !body.isStatic) {
+            body.exploded = true;
+            w.pendingBooms.push({ x: body.x, y: body.y, t: 0.02 });
+          }
+        }
       }
     }
-    // Impact report (once per pair per step, from the strongest contact).
-    if (world.onImpact) {
-      let worst = null, worstSpeed = 0;
-      for (const c of fresh) {
-        const va = velocityAt(a, c.px, c.py);
-        const vb = velocityAt(b, c.px, c.py);
-        const speed = Math.abs((vb.x - va.x) * c.nx + (vb.y - va.y) * c.ny);
-        if (speed > worstSpeed) { worstSpeed = speed; worst = c; }
-      }
-      if (worst && worstSpeed > 260) {
-        world.onImpact(a, b, worstSpeed, worst.px, worst.py);
-        if (a.sleep) wakeBody(a);
-        if (b.sleep) wakeBody(b);
-      }
-    }
-  }
-  // Drop stale contact pairs.
-  for (const key of [...world.contacts.keys()]) {
-    if (!seen.has(key)) world.contacts.delete(key);
   }
 
-  // Joints. The impulse accumulator is per-step: it is reset here, so a
-  // joint breaks only on one hard hit, never from standing still.
-  for (const j of world.joints) j.impulse = 0;
-  for (const j of world.joints) {
-    if (j.broken) continue;
-    solveJoint(world, j, dt);
-    solveJoint(world, j, dt);
-    solveJoint(world, j, dt);
-    solveJoint(world, j, dt);
+  // Joint breakage.
+  for (const j of [...w.joints]) {
+    if (j.breakForce === Infinity) continue;
+    const mag = j.type === 'pin' ? Math.hypot(j.jx, j.jy) : j.j;
+    if (mag > j.breakForce) {
+      removeJoint(w, j);
+      w.fx.push({ type: 'snap', x: (j.pa.x + j.pb.x) / 2, y: (j.pa.y + j.pb.y) / 2 });
+    }
   }
-  world.joints = world.joints.filter((j) => !j.broken);
 
   // Sleeping.
-  for (const b of world.bodies) {
+  for (const b of bodies) {
     if (b.isStatic) continue;
-    const speed = Math.hypot(b.vx, b.vy) + Math.abs(b.av) * 20;
-    if (speed < WORLD.sleepSpeed) {
+    const speedSq = b.vx * b.vx + b.vy * b.vy + (b.av * 24) * (b.av * 24);
+    if (speedSq < 100) {
       b.sleepTime += dt;
-      if (b.sleepTime > WORLD.sleepTime) {
-        b.sleep = true;
-        b.vx = 0; b.vy = 0; b.av = 0;
+      if (b.sleepTime > 0.6) {
+        b.sleeping = true;
+        b.vx = 0;
+        b.vy = 0;
+        b.av = 0;
       }
     } else {
       b.sleepTime = 0;
-      b.sleep = false;
     }
   }
 
-  // Particles.
-  for (const p of world.particles) {
-    p.life -= dt;
-    p.x += p.vx * dt;
-    p.y += p.vy * dt;
-    p.vy += 500 * dt;
-    p.vx *= (1 - 1.2 * dt);
-  }
-  world.particles = world.particles.filter((p) => p.life > 0);
-}
-
-export function wakeBody(b) {
-  b.sleep = false;
-  b.sleepTime = 0;
-}
-
-export function explodeAt(world, x, y, radius, power) {
-  for (const b of world.bodies) {
-    if (b.isStatic) continue;
-    const dx = b.x - x, dy = b.y - y;
-    const dist = Math.hypot(dx, dy);
-    if (dist > radius + 40) continue;
-    wakeBody(b);
-    const falloff = 1 - Math.min(1, dist / radius);
-    const force = power * (0.35 + 0.65 * falloff);
-    const nx = dist === 0 ? 0 : dx / dist;
-    const ny = dist === 0 ? -1 : dy / dist;
-    b.vx += nx * force * b.invMass * 60;
-    b.vy += (ny * force - force * 0.25) * b.invMass * 60;
-    // Deterministic spin from the body id (no Math.random: shots must repeat).
-    b.av += (((b.id * 2654435761) % 1000) / 1000 - 0.5) * 6;
-  }
-  if (world.onExplode) world.onExplode(x, y, radius);
+  // Save this step's contacts for warm starting the next.
+  w.prevContacts = contacts.map((c) => ({
+    key: c.a.id < c.b.id ? `${c.a.id}-${c.b.id}` : `${c.b.id}-${c.a.id}`,
+    pts: c.pts.map((p) => ({ x: p.x, y: p.y, jn: p.jn, jt: p.jt })),
+  }));
 }
