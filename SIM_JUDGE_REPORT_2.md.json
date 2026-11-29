@@ -1,0 +1,100 @@
+{
+ "slug": "best-physics-sandbox-game-20261129-0300",
+ "provider": "deepseek",
+ "model": "deepseek/deepseek-v4.1-flash:free",
+ "verdict": "WORTH SUBMIT",
+ "win_rate": 1.0,
+ "n_calls": 2,
+ "total_tokens": 8157,
+ "duels": [
+  [
+   "OLD",
+   {
+    "x": "NEW",
+    "y": "OLD",
+    "calls": [
+     {
+      "order": [
+       "NEW",
+       "OLD"
+      ],
+      "winner": "NEW",
+      "margin": 1,
+      "deciding_criterion": 5,
+      "per_criterion": [
+       {
+        "criterion": 1,
+        "winner": "tie",
+        "note": "Both covers show the same playable sandbox: toolbar, built structure, balls in motion, balloons, and scored result cells."
+       },
+       {
+        "criterion": 2,
+        "winner": "tie",
+        "note": "Identical visible toolset (crates, beams, ropes, wheels, balloons, kegs) and modes (Free Play, Bridge, Tower, Knockdown)."
+       },
+       {
+        "criterion": 3,
+        "winner": "tie",
+        "note": "Screenshots show the same physics feel and control layout; no visible difference in precision or fairness."
+       },
+       {
+        "criterion": 4,
+        "winner": "tie",
+        "note": "Same art, palette, and effects in both entries; neither copies a commercial title."
+       },
+       {
+        "criterion": 5,
+        "winner": "A",
+        "note": "Both are split identically by function, but A's materials.js is notably larger (10.7KB vs 9.6KB), indicating a more complete material module."
+       }
+      ],
+      "reason": "The screenshots are effectively identical, so criteria 1-4 tie; the only differentiator is the outline, where Entry A's larger, more developed materials.js gives it a slight structural/completeness edge.",
+      "tokens": 4258
+     },
+     {
+      "order": [
+       "OLD",
+       "NEW"
+      ],
+      "winner": "NEW",
+      "margin": 1,
+      "deciding_criterion": 5,
+      "per_criterion": [
+       {
+        "criterion": 1,
+        "winner": "tie",
+        "note": "Both contact sheets show the same playable GravityWorks sandbox with toolbar, structures, and balls in motion."
+       },
+       {
+        "criterion": 2,
+        "winner": "tie",
+        "note": "Identical visible modes (Free Play, Bridge, Tower, Knockdown) and part set; no visible depth difference."
+       },
+       {
+        "criterion": 3,
+        "winner": "tie",
+        "note": "Same visuals of weight, impact, and placement UI in both entries."
+       },
+       {
+        "criterion": 4,
+        "winner": "tie",
+        "note": "Identical art, materials, and effects; both look built rather than dumped."
+       },
+       {
+        "criterion": 5,
+        "winner": "B",
+        "note": "Same file layout, but B's modules (input.js, materials.js) are marginally larger and more developed, e.g. spawnCrateAtClick."
+       }
+      ],
+      "reason": "The screenshots are effectively identical, so the only measurable difference is B's slightly more developed input/materials modules, giving it a hair's-edge structural edge.",
+      "tokens": 3899
+     }
+    ],
+    "avg_margin": 1.0,
+    "winner": "NEW",
+    "n_calls": 2,
+    "total_tokens": 8157
+   }
+  ]
+ ]
+}
