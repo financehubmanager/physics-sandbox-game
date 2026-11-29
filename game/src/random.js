@@ -1,8 +1,9 @@
-// random.js — one clear job: a small seeded generator so demo scenes,
-// clouds and particles are identical on every run.
-export function mulberry32(seed) {
+// GravityWorks — tiny seeded random number generator (mulberry32).
+// One job: deterministic randomness, so screenshots and replays reproduce.
+
+export function makeRng(seed) {
   let a = seed >>> 0;
-  return function nextRandom() {
+  return function next() {
     a |= 0;
     a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
@@ -11,10 +12,10 @@ export function mulberry32(seed) {
   };
 }
 
-export function pickRandom(rng, list) {
-  return list[Math.floor(rng() * list.length)];
+export function range(rng, min, max) {
+  return min + rng() * (max - min);
 }
 
-export function rangeRandom(rng, min, max) {
-  return min + rng() * (max - min);
+export function pick(rng, arr) {
+  return arr[Math.floor(rng() * arr.length)];
 }
