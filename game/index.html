@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GravityWorks — Physics Sandbox</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #1c2733;
+    color: #e8eef2;
+    font-family: "Segoe UI", system-ui, sans-serif;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 14px;
+    background: #22303c;
+    border-bottom: 2px solid #31465a;
+    flex-wrap: wrap;
+  }
+  h1 { font-size: 20px; letter-spacing: 0.5px; white-space: nowrap; }
+  h1 span { color: #ffd94d; }
+  #mode-bar { display: flex; gap: 6px; margin-left: 8px; }
+  .mode-btn, .action-btn {
+    background: #31465a;
+    color: #e8eef2;
+    border: 1px solid #4a6378;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .mode-btn:hover, .action-btn:hover { background: #3d5a73; }
+  .mode-btn.active { background: #e8b13c; color: #22303c; border-color: #e8b13c; font-weight: 700; }
+  .actions { margin-left: auto; display: flex; gap: 6px; }
+  #btn-test { background: #2fae4e; border-color: #2fae4e; font-weight: 700; }
+  #btn-test:hover { background: #37c25c; }
+  main { display: flex; flex: 1; min-height: 0; }
+  #toolbar {
+    width: 148px;
+    background: #22303c;
+    border-right: 2px solid #31465a;
+    padding: 10px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    overflow-y: auto;
+  }
+  #toolbar h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 1px; color: #9fb4c4; margin-bottom: 2px; }
+  .tool-btn {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: #2c3e4e;
+    color: #e8eef2;
+    border: 1px solid #4a6378;
+    border-radius: 6px;
+    padding: 7px 9px;
+    font-size: 13px;
+    cursor: pointer;
+    text-align: left;
+  }
+  .tool-btn:hover { background: #3d5a73; }
+  .tool-btn.active { background: #e8b13c; color: #22303c; border-color: #e8b13c; font-weight: 700; }
+  .tool-key {
+    background: rgba(0,0,0,0.25);
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .tool-btn.active .tool-key { background: rgba(0,0,0,0.15); }
+  #stage { flex: 1; display: flex; align-items: center; justify-content: center; padding: 10px; min-width: 0; }
+  #game-canvas {
+    width: 100%;
+    max-width: 1280px;
+    aspect-ratio: 16 / 9;
+    background: #7ec8ee;
+    border-radius: 8px;
+    box-shadow: 0 8px 30px rgba(0,0,0,0.45);
+    cursor: crosshair;
+    display: block;
+  }
+  footer {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    padding: 7px 14px;
+    background: #22303c;
+    border-top: 2px solid #31465a;
+    font-size: 13px;
+    flex-wrap: wrap;
+  }
+  #status-text { flex: 1; min-width: 200px; color: #ffd94d; }
+  #stars-text { color: #ffd94d; font-weight: 700; }
+  #parts-text, #fps-text { color: #9fb4c4; }
+  .hint { color: #7d93a5; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>GRAVITY<span>WORKS</span> — Physics Sandbox</h1>
+  <div id="mode-bar"></div>
+  <div class="actions">
+    <button class="action-btn" id="btn-test" style="display:none">▶ Test Cart</button>
+    <button class="action-btn" id="btn-pause">⏸ Pause</button>
+    <button class="action-btn" id="btn-gravity">Gravity: Earth gravity</button>
+    <button class="action-btn" id="btn-undo">Undo</button>
+    <button class="action-btn" id="btn-clear">Clear</button>
+    <button class="action-btn" id="btn-sound">🔊 Sound on</button>
+  </div>
+</header>
+<main>
+  <div id="toolbar"><h2>Build tools</h2></div>
+  <div id="stage"><canvas id="game-canvas" width="1280" height="720"></canvas></div>
+</main>
+<footer>
+  <span id="status-text">Welcome to GravityWorks — pick a tool and build something.</span>
+  <span id="stars-text"></span>
+  <span id="parts-text">Parts: 0 / 220</span>
+  <span id="fps-text">FPS: 60</span>
+  <span class="hint">Space pause · R reset · G gravity · Ctrl+Z undo</span>
+</footer>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>
