@@ -1,203 +1,236 @@
-// input.js — one clear job: turn mouse and keyboard into game actions.
-// Drag to throw, drag to draw beams and ropes, click to spawn or erase.
-// Every placement snaps to a 10 px grid so builds line up cleanly.
-import { WORLD } from './config.js';
-import { spawnPart, spawnBeam, weldBeamEnds } from './materials.js';
-import { makeRopeJoint, bodyToLocal, wakeBody, explodeAt } from './physics.js';
-import { spawnExplosion } from './world.js';
+// GravityWorks — mouse + keyboard input: tools, drag-to-draw, grab spring,
+// eraser, undo. One job: turn pointer and key events into world changes.
+// The game object it needs: { world, setTool, setMode, ... } supplied by main.js.
 
-export const GRID = 10;
+import { BEAM_MAX_LEN, removePart, spawnBall, spawnBalloon, spawnBeam, spawnCrateAtClick, spawnKeg, spawnRope, spawnWheel } from './materials.js';
+import { refundBall, resetGame, startCartTest, trySpawnBall } from './world.js';
+import { addJoint, bodyAtPoint, createBody, pinJoint, removeJoint } from './physics.js';
 
-export function snap(v) {
+const GRID = 10;
+
+function snap(v) {
   return Math.round(v / GRID) * GRID;
 }
 
-export function makeInput(game) {
-  const state = {
-    tool: 'drag',
+export function createInput(game) {
+  const input = {
+    tool: 'grab',
     mouse: { x: 0, y: 0, down: false },
-    dragStart: null,
-    grabbed: null,
-    grabOffset: { x: 0, y: 0 },
-    ghost: null,
-    ropeStart: null,
+    dragStart: null, // {x, y} for beam / rope drawing
+    grabJoint: null,
+    grabBody: null,
+    mouseBody: null,
+    preview: null,
   };
 
-  function canvasPos(event) {
+  function canvasPos(ev) {
     const rect = game.canvas.getBoundingClientRect();
-    const scaleX = WORLD.width / rect.width;
-    const scaleY = WORLD.height / rect.height;
     return {
-      x: (event.clientX - rect.left) * scaleX,
-      y: (event.clientY - rect.top) * scaleY,
+      x: ((ev.clientX - rect.left) / rect.width) * game.canvas.width,
+      y: ((ev.clientY - rect.top) / rect.height) * game.canvas.height,
     };
   }
 
-  function pickBody(x, y) {
-    let best = null, bestD = Infinity;
-    for (const b of game.world.bodies) {
-      if (b.isStatic) continue;
-      let d;
-      if (b.kind === 'circle') d = Math.hypot(x - b.x, y - b.y) - b.r;
-      else {
-        const local = bodyToLocal(b, x, y);
-        d = Math.max(Math.abs(local.x) - b.w / 2, Math.abs(local.y) - b.h / 2);
-      }
-      if (d < 12 && d < bestD) { best = b; bestD = d; }
+  function ensureMouseBody() {
+    if (!input.mouseBody) {
+      input.mouseBody = createBody({
+        kind: 'mouse',
+        shape: { type: 'circle', r: 2 },
+        x: input.mouse.x,
+        y: input.mouse.y,
+        static: true,
+      });
+      game.world.bodies.push(input.mouseBody);
     }
-    return best;
+    input.mouseBody.x = input.mouse.x;
+    input.mouseBody.y = input.mouse.y;
+    return input.mouseBody;
   }
 
-  function nearestAnchor(x, y) {
-    // The closest point on any body surface, for rope ends.
-    let best = null, bestD = Infinity;
-    for (const b of game.world.bodies) {
-      let px = x, py = y;
-      if (b.kind === 'circle') {
-        const d = Math.hypot(x - b.x, y - b.y) || 1;
-        px = b.x + ((x - b.x) / d) * b.r;
-        py = b.y + ((y - b.y) / d) * b.r;
-      } else {
-        const local = bodyToLocal(b, x, y);
-        const lx = Math.max(-b.w / 2, Math.min(b.w / 2, local.x));
-        const ly = Math.max(-b.h / 2, Math.min(b.h / 2, local.y));
-        const c = Math.cos(b.angle), s = Math.sin(b.angle);
-        px = b.x + lx * c - ly * s;
-        py = b.y + lx * s + ly * c;
-      }
-      const d = Math.hypot(px - x, py - y);
-      if (d < bestD) { bestD = d; best = { body: b, x: px, y: py }; }
+  function pushUndo(entry) {
+    game.world.undoStack.push(entry);
+    if (game.world.undoStack.length > 60) game.world.undoStack.shift();
+  }
+
+  function spawnWithUndo(kind, x, y, spawnFn) {
+    const w = game.world;
+    if (w.parts.length >= 220 && kind !== 'ball') {
+      w.message = 'Part limit reached (220). Erase something first.';
+      return null;
     }
-    return best;
+    const part = spawnFn(w, x, y);
+    if (!part) return null;
+    pushUndo({ type: 'spawn', part, ballRefund: w.mode === 'knockdown' && kind === 'ball' });
+    return part;
   }
 
-  function detonateBomb(body) {
-    const { world, rng } = game;
-    spawnExplosion(world, rng, body.x, body.y);
-    explodeAt(world, body.x, body.y, 260, 90);
-    game.audio.boom();
-    game.removeBodyTracked(body);
+  function undo() {
+    const w = game.world;
+    const entry = w.undoStack.pop();
+    if (!entry) return;
+    if (entry.type === 'spawn') {
+      removePart(w, entry.part);
+      if (entry.ballRefund) {
+        refundBall(w);
+        w.thrownBalls = w.thrownBalls.filter((b) => !entry.part.bodies.includes(b));
+      }
+      w.message = 'Undone.';
+    }
   }
 
-  function onDown(event) {
-    game.audio.unlock();
-    const pos = canvasPos(event);
-    state.mouse = { ...pos, down: true };
-    const tool = state.tool;
-    if (tool === 'drag') {
-      const body = pickBody(pos.x, pos.y);
+  function eraseAt(x, y) {
+    const w = game.world;
+    const body = bodyAtPoint(w, x, y);
+    if (!body) return;
+    if (body.kind === 'cart' || body.kind === 'ground' || body.kind === 'wall') return;
+    const partId = body.data && body.data.partId;
+    const part = w.parts.find((p) => p.id === partId);
+    if (!part) return;
+    const wasBall = w.mode === 'knockdown' && part.kind === 'ball';
+    removePart(w, part);
+    if (wasBall) {
+      refundBall(w);
+      w.thrownBalls = w.thrownBalls.filter((b) => !part.bodies.includes(b));
+    }
+    w.fx.push({ type: 'sound', name: 'erase' });
+  }
+
+  function onPointerDown(ev) {
+    const p = canvasPos(ev);
+    input.mouse.x = p.x;
+    input.mouse.y = p.y;
+    input.mouse.down = true;
+    const w = game.world;
+    if (w.status === 'won' || w.status === 'lost') {
+      // Let the player keep playing with the scene after a result.
+    }
+    const tool = input.tool;
+    if (tool === 'grab') {
+      const body = bodyAtPoint(w, p.x, p.y);
       if (body) {
-        if (body.material === 'bomb') { detonateBomb(body); return; }
-        state.grabbed = body;
-        game.world.grabbedBody = body;
-        state.grabOffset = { x: body.x - pos.x, y: body.y - pos.y };
-        wakeBody(body);
+        const mouseBody = ensureMouseBody();
+        const joint = pinJoint(mouseBody, body, p.x, p.y, p.x, p.y, {
+          kind: 'grab',
+          beta: 0.35,
+          breakForce: Infinity,
+          collide: true,
+        });
+        w.joints.push(joint);
+        input.grabJoint = joint;
+        input.grabBody = body;
+        w.grabbedBody = body;
+        body.sleeping = false;
+        body.sleepTime = 0;
       }
-    } else if (tool === 'wood' || tool === 'steel') {
-      state.dragStart = { x: snap(pos.x), y: snap(pos.y) };
-    } else if (tool === 'rope') {
-      const anchor = nearestAnchor(pos.x, pos.y);
-      state.ropeStart = anchor;
-      state.dragStart = anchor ? { x: anchor.x, y: anchor.y } : { x: pos.x, y: pos.y };
-    } else if (tool === 'erase') {
-      const body = pickBody(pos.x, pos.y);
-      if (body) game.removeBodyTracked(body);
-    } else if (tool === 'bomb') {
-      const body = pickBody(pos.x, pos.y);
-      if (body && body.material === 'bomb') detonateBomb(body);
-      else game.addBodyTracked(spawnPart(game.world, 'bomb', snap(pos.x), snap(pos.y)));
-    } else {
-      // Spawn tools: wheel, ball, crate, balloon.
-      // Knockdown has 3 wrecking balls (SEDANG-1 fix): each ball spawned
-      // here spends one; at 0 no more spawn. Undo refunds one (main.js).
-      const ch = game.challenge;
-      if (tool === 'ball' && ch && ch.mode === 'knockdown') {
-        if (ch.ballsLeft <= 0) return;
-        ch.ballsLeft -= 1;
+    } else if (tool === 'wood' || tool === 'steel' || tool === 'rope') {
+      input.dragStart = { x: snap(p.x), y: snap(p.y) };
+    } else if (tool === 'eraser') {
+      eraseAt(p.x, p.y);
+    } else if (tool === 'wheel') spawnWithUndo('wheel', p.x, p.y, spawnWheel);
+    else if (tool === 'ball') {
+      const part = trySpawnBall(w, spawnBall, p.x, p.y);
+      if (part) pushUndo({ type: 'spawn', part, ballRefund: w.mode === 'knockdown' });
+    } else if (tool === 'crate') spawnWithUndo('crate', p.x, p.y, spawnCrateAtClick);
+    else if (tool === 'balloon') spawnWithUndo('balloon', p.x, p.y, spawnBalloon);
+    else if (tool === 'keg') spawnWithUndo('keg', p.x, p.y, spawnKeg);
+    game.onInput();
+  }
+
+  function onPointerMove(ev) {
+    const p = canvasPos(ev);
+    input.mouse.x = p.x;
+    input.mouse.y = p.y;
+    if (input.grabJoint) ensureMouseBody();
+    if (input.dragStart) {
+      const tool = input.tool;
+      const x2 = snap(p.x);
+      const y2 = snap(p.y);
+      if (tool === 'wood' || tool === 'steel') {
+        const len = Math.hypot(x2 - input.dragStart.x, y2 - input.dragStart.y);
+        if (len > BEAM_MAX_LEN) {
+          const a = Math.atan2(y2 - input.dragStart.y, x2 - input.dragStart.x);
+          input.preview = {
+            type: 'beam',
+            x1: input.dragStart.x,
+            y1: input.dragStart.y,
+            x2: input.dragStart.x + Math.cos(a) * BEAM_MAX_LEN,
+            y2: input.dragStart.y + Math.sin(a) * BEAM_MAX_LEN,
+          };
+        } else {
+          input.preview = { type: 'beam', x1: input.dragStart.x, y1: input.dragStart.y, x2, y2 };
+        }
+      } else if (tool === 'rope') {
+        input.preview = { type: 'rope', x1: input.dragStart.x, y1: input.dragStart.y, x2, y2 };
       }
-      const body = spawnPart(game.world, tool, snap(pos.x), snap(pos.y));
-      game.addBodyTracked(body);
-      game.audio.place();
     }
   }
 
-  function onMove(event) {
-    const pos = canvasPos(event);
-    state.mouse = { ...pos, down: state.mouse.down };
-    if (state.dragStart && (state.tool === 'wood' || state.tool === 'steel' || state.tool === 'rope')) {
-      state.ghost = {
-        x0: state.dragStart.x, y0: state.dragStart.y,
-        x1: snap(pos.x), y1: snap(pos.y),
-        thickness: state.tool === 'steel' ? 12 : 16,
-        color: state.tool === 'steel' ? '#aeb9cc' : '#d99a4a',
-      };
+  function onPointerUp(ev) {
+    const p = canvasPos(ev);
+    input.mouse.down = false;
+    const w = game.world;
+    if (input.grabJoint) {
+      removeJoint(w, input.grabJoint);
+      input.grabJoint = null;
+      input.grabBody = null;
+      w.grabbedBody = null;
     }
-    if (state.grabbed) {
-      // Mouse spring: pull the body toward the cursor, hard enough to throw.
-      const b = state.grabbed;
-      const tx = pos.x + state.grabOffset.x;
-      const ty = pos.y + state.grabOffset.y;
-      const k = 0.9;
-      b.vx += (tx - b.x) * k;
-      b.vy += (ty - b.y) * k;
-      b.vx *= 0.55;
-      b.vy *= 0.55;
-      b.av *= 0.7;
-      wakeBody(b);
+    if (input.dragStart) {
+      const tool = input.tool;
+      const x2 = snap(p.x);
+      const y2 = snap(p.y);
+      if (tool === 'wood' || tool === 'steel') {
+        const part = spawnBeam(w, tool, input.dragStart.x, input.dragStart.y, x2, y2);
+        if (part) pushUndo({ type: 'spawn', part });
+      } else if (tool === 'rope') {
+        const part = spawnRope(w, input.dragStart.x, input.dragStart.y, x2, y2);
+        if (part) pushUndo({ type: 'spawn', part });
+      }
+      input.dragStart = null;
+      input.preview = null;
     }
+    game.onInput();
   }
 
-  function onUp(event) {
-    const pos = canvasPos(event);
-    state.mouse.down = false;
-    if (state.grabbed) {
-      state.grabbed = null;
-      game.world.grabbedBody = null;
-      state.ghost = null;
-      state.dragStart = null;
+  function onKey(ev) {
+    const w = game.world;
+    if (ev.key === ' ' && !ev.repeat) {
+      ev.preventDefault();
+      game.togglePause();
       return;
     }
-    if (state.dragStart && (state.tool === 'wood' || state.tool === 'steel')) {
-      const x0 = state.dragStart.x, y0 = state.dragStart.y;
-      const x1 = snap(pos.x), y1 = snap(pos.y);
-      if (Math.hypot(x1 - x0, y1 - y0) >= 24) {
-        const beam = spawnBeam(game.world, state.tool, x0, y0, x1, y1);
-        const joints = weldBeamEnds(game.world, beam);
-        game.addBodyTracked(beam, joints);
-        game.audio.place();
-        if (joints.length > 0) game.audio.creak();
-      }
-    } else if (state.dragStart && state.tool === 'rope' && state.ropeStart) {
-      const end = nearestAnchor(pos.x, pos.y);
-      if (end && end.body !== state.ropeStart.body) {
-        const startLocal = bodyToLocal(state.ropeStart.body, state.ropeStart.x, state.ropeStart.y);
-        const endLocal = bodyToLocal(end.body, end.x, end.y);
-        const rest = Math.hypot(end.x - state.ropeStart.x, end.y - state.ropeStart.y) * 1.08;
-        const joint = makeRopeJoint(state.ropeStart.body, end.body, startLocal.x, startLocal.y, endLocal.x, endLocal.y, rest, 3000);
-        game.world.joints.push(joint);
-        game.addBodyTracked(null, [joint]);
-        game.audio.place();
-      }
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
+      ev.preventDefault();
+      undo();
+      return;
     }
-    state.dragStart = null;
-    state.ropeStart = null;
-    state.ghost = null;
+    if (ev.key === 'r' || ev.key === 'R') {
+      resetGame(w, w.mode);
+      game.onModeChange();
+      return;
+    }
+    if (ev.key === 'g' || ev.key === 'G') {
+      w.message = game.cycleGravity();
+      return;
+    }
+    if (ev.key === 't' || ev.key === 'T') {
+      if (w.mode === 'bridge') startCartTest(w);
+      return;
+    }
+    const toolByKey = {
+      1: 'grab', 2: 'wood', 3: 'steel', 4: 'rope', 5: 'wheel',
+      6: 'ball', 7: 'crate', 8: 'balloon', 9: 'keg', 0: 'eraser',
+    };
+    const tool = toolByKey[ev.key];
+    if (tool) game.setTool(tool);
   }
 
-  game.canvas.addEventListener('mousedown', onDown);
-  game.canvas.addEventListener('mousemove', onMove);
-  window.addEventListener('mouseup', onUp);
-  game.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  game.canvas.addEventListener('pointerdown', onPointerDown);
+  window.addEventListener('pointermove', onPointerMove);
+  window.addEventListener('pointerup', onPointerUp);
+  window.addEventListener('keydown', onKey);
 
-  window.addEventListener('keydown', (event) => {
-    if (event.target && (event.target.tagName === 'INPUT' || event.target.tagName === 'TEXTAREA')) return;
-    const key = event.key.toLowerCase();
-    if (key === ' ') { event.preventDefault(); game.togglePause(); }
-    else if (key === 'r') game.resetMode();
-    else if (key === 'g') game.cycleGravity();
-    else if (key === 'z' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); game.undo(); }
-    else if (key === 'delete' || key === 'backspace') game.clearParts();
-  });
-
-  return state;
+  input.undo = undo;
+  input.eraseAt = eraseAt;
+  return input;
 }
