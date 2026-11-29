@@ -1,80 +1,110 @@
-// audio.js — one clear job: tiny synthesized sounds, no audio files.
-// Everything is an oscillator or filtered noise, started after a gesture.
-export function makeAudio() {
-  let ctx = null;
-  let muted = false;
-  let lastThud = 0;
+// GravityWorks — synthesized sound effects (WebAudio, no audio files).
+// One job: turn game events into short synthesized sounds. Silent until the
+// first user gesture (browser rule); the shot runner never creates audio.
+
+export function createAudio() {
+  const audio = {
+    ctx: null,
+    master: null,
+    enabled: true,
+    lastThud: 0,
+  };
 
   function ensure() {
-    if (!ctx) {
-      try {
-        const AC = window.AudioContext || window.webkitAudioContext;
-        ctx = new AC();
-      } catch {
-        ctx = null;
-      }
+    if (audio.ctx) {
+      if (audio.ctx.state === 'suspended') audio.ctx.resume();
+      return true;
     }
-    if (ctx && ctx.state === 'suspended') ctx.resume();
-    return ctx;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return false;
+      audio.ctx = new AC();
+      audio.master = audio.ctx.createGain();
+      audio.master.gain.value = 0.35;
+      audio.master.connect(audio.ctx.destination);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
-  function tone(freq, dur, type, gain, slideTo) {
-    const ac = ensure();
-    if (!ac || muted) return;
-    const osc = ac.createOscillator();
-    const g = ac.createGain();
-    osc.type = type || 'sine';
-    osc.frequency.setValueAtTime(freq, ac.currentTime);
-    if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, ac.currentTime + dur);
-    g.gain.setValueAtTime(gain, ac.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
-    osc.connect(g).connect(ac.destination);
-    osc.start();
-    osc.stop(ac.currentTime + dur);
+  function noiseBuffer(duration) {
+    const ctx = audio.ctx;
+    const buf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * duration), ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+    return buf;
   }
 
-  function noise(dur, gain, lowpass) {
-    const ac = ensure();
-    if (!ac || muted) return;
-    const len = Math.floor(ac.sampleRate * dur);
-    const buffer = ac.createBuffer(1, len, ac.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
-    const src = ac.createBufferSource();
-    src.buffer = buffer;
-    const filter = ac.createBiquadFilter();
+  function burst(filterFreq, duration, gain) {
+    const ctx = audio.ctx;
+    const src = ctx.createBufferSource();
+    src.buffer = noiseBuffer(duration);
+    const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.frequency.value = lowpass || 800;
-    const g = ac.createGain();
-    g.gain.value = gain;
-    src.connect(filter).connect(g).connect(ac.destination);
+    filter.frequency.value = filterFreq;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(gain, ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration);
+    src.connect(filter);
+    filter.connect(g);
+    g.connect(audio.master);
     src.start();
+    src.stop(ctx.currentTime + duration);
   }
 
-  return {
-    unlock() { ensure(); },
-    toggleMute() { muted = !muted; return muted; },
-    get muted() { return muted; },
-    click() { tone(660, 0.06, 'triangle', 0.12); },
-    place() { tone(220, 0.09, 'triangle', 0.15, 160); },
-    thud(strength) {
-      const now = performance.now();
-      if (now - lastThud < 70) return; // one thud per burst of impacts
-      lastThud = now;
-      const s = Math.min(1, strength / 900);
-      tone(90 + 40 * (1 - s), 0.14, 'sine', 0.25 * s + 0.05, 50);
-      noise(0.1, 0.12 * s, 500);
-    },
-    creak() { tone(140, 0.18, 'sawtooth', 0.05, 90); },
-    pop() { tone(520, 0.1, 'sine', 0.2, 900); noise(0.06, 0.1, 2000); },
-    boom() {
-      noise(0.7, 0.5, 300);
-      tone(60, 0.5, 'sine', 0.4, 30);
-    },
-    win() {
-      const notes = [523, 659, 784, 1047];
-      notes.forEach((f, i) => setTimeout(() => tone(f, 0.22, 'triangle', 0.18), i * 110));
-    },
-    lose() { tone(320, 0.3, 'triangle', 0.15, 180); },
+  function tone(freq, endFreq, duration, type, gain) {
+    const ctx = audio.ctx;
+    const osc = ctx.createOscillator();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, ctx.currentTime);
+    if (endFreq !== freq) osc.frequency.exponentialRampToValueAtTime(endFreq, ctx.currentTime + duration);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(gain, ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration);
+    osc.connect(g);
+    g.connect(audio.master);
+    osc.start();
+    osc.stop(ctx.currentTime + duration);
+  }
+
+  audio.unlock = function unlock() {
+    ensure();
   };
+
+  audio.play = function play(name, strength = 1) {
+    if (!audio.enabled) return;
+    if (!ensure()) return;
+    const now = performance.now();
+    if (name === 'thud') {
+      if (now - audio.lastThud < 70) return; // don't machine-gun thuds
+      audio.lastThud = now;
+      burst(300 + strength * 2, 0.12, 0.25 + Math.min(0.5, strength / 400));
+      tone(90, 45, 0.12, 'sine', 0.3);
+    } else if (name === 'pop') {
+      tone(520, 140, 0.12, 'square', 0.18);
+      burst(1200, 0.08, 0.15);
+    } else if (name === 'boom') {
+      burst(220, 0.7, 0.9);
+      tone(120, 28, 0.6, 'sine', 0.7);
+    } else if (name === 'snap') {
+      burst(2400, 0.06, 0.25);
+      tone(900, 300, 0.07, 'triangle', 0.2);
+    } else if (name === 'weld') {
+      tone(1400, 900, 0.05, 'triangle', 0.12);
+    } else if (name === 'click') {
+      tone(800, 600, 0.04, 'triangle', 0.12);
+    } else if (name === 'erase') {
+      burst(900, 0.09, 0.15);
+    } else if (name === 'win') {
+      const notes = [523, 659, 784, 1047];
+      notes.forEach((f, i) => {
+        setTimeout(() => tone(f, f, 0.22, 'triangle', 0.25), i * 110);
+      });
+    } else if (name === 'lose') {
+      tone(330, 165, 0.4, 'triangle', 0.22);
+    }
+  };
+
+  return audio;
 }
